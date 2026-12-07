@@ -1,0 +1,71 @@
+{
+  "name": "@aiprimitivesstudio/mistral-vibe-runtime",
+  "version": "1.0.0",
+  "license": "MIT",
+  "author": "AiPrimitivesStudio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AiPrimitivesStudio/mistral-vibe-runtime.git"
+  },
+  "homepage": "https://github.com/AiPrimitivesStudio/mistral-vibe-runtime#readme",
+  "bugs": {
+    "url": "https://github.com/AiPrimitivesStudio/mistral-vibe-runtime/issues"
+  },
+  "keywords": [
+    "mistral",
+    "vibe",
+    "runtime",
+    "bridge",
+    "llm"
+  ],
+  "prettier": {
+    "semi": false,
+    "printWidth": 120
+  },
+  "description": "The Mistral Vibe runtime library: the bridge process pool, the account model, the auto router and the login machinery shared by the opencode plugin and the OpenAI server daemon",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./config": "./src/config.ts",
+    "./auto": "./src/auto.ts",
+    "./efforts": "./src/efforts.ts",
+    "./protocol": "./src/protocol.ts",
+    "./process": "./src/process.ts",
+    "./runtime": "./src/runtime.ts",
+    "./accounts": "./src/accounts.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --import ./test/loader.mjs --experimental-transform-types --test \"test/*.test.mjs\"",
+    "test:unit": "node --import ./test/loader.mjs --experimental-transform-types --test \"test/unit*.test.mjs\"",
+    "coverage:unit": "c8 --check-coverage --lines 95 --branches 90 --all --include \"src/**/*.ts\" --reporter=text --reporter=text-summary node --import ./test/loader.mjs --experimental-transform-types --test \"test/unit*.test.mjs\"",
+    "test:e2e": "node --import ./test/loader.mjs --experimental-transform-types --test \"test/bridge*.test.mjs\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "coverage": "c8 --check-coverage --lines 95 --branches 90 --all --include \"src/**/*.ts\" --reporter=text --reporter=text-summary node --import ./test/loader.mjs --experimental-transform-types --test \"test/*.test.mjs\"",
+    "dev": "node ../../../scripts/dev.mjs --no-publish"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "4.0.39",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "c8": "^12.0.0",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.74.0"
+  },
+  "main": "./src/index.ts"
+}

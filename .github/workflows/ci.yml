@@ -1,0 +1,138 @@
+name: 00 - Continuous Integration
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+# Pushes to main are covered by cd.yml, which runs these same gates (via
+# workflow_call) before every release; PRs run them standalone here.
+
+jobs:
+  commit-policy:
+    # The commit message style IS the release policy (cd.yml derives the
+    # semver bump from it); reject pull requests that do not follow it.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce commit message policy
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          format='^(feat|fix|chore|docs|test|refactor|perf|ci|build|style)(\([a-z0-9._/-]+\))?: .+'
+          item='^- (feat|fix|chore|docs|test|refactor|perf|ci|build|style)(\([a-z0-9._/-]+\))?: .+ \(SEMVER_(MAJOR|MINOR|PATCH|NONE)\)$'
+          attempted='^- [a-z]+(\([a-z0-9._/-]+\))?: '
+          status=0
+          while IFS= read -r -d $'\x1e' message; do
+            subject="$(grep -m1 . <<< "$message" || true)"
+            # git log emits an extra newline after each entry: skip the empty
+            # segments that leaves behind (machine separator, not a commit).
+            [ -z "$subject" ] && continue
+            if ! grep -qE "$format" <<< "$subject"; then
+              echo "::error::Subject must follow '<type>(<scope>)?: <subject>' (allowed types: feat fix chore docs test refactor perf ci build style): '$subject'"
+              status=1
+            fi
+            if [ "${#subject}" -gt 72 ]; then
+              echo "::error::Subject longer than 72 characters (${#subject}): '$subject'"
+              status=1
+            fi
+            if grep -qE '\.$' <<< "$subject"; then
+              echo "::error::Subject must not end with a period: '$subject'"
+              status=1
+            fi
+            # Generated release commits ("chore(release): vX.Y.Z", cut by
+            # cd.yml) carry no changes lines by design: the work they
+            # release was already itemized and reviewed in the feature pull
+            # requests. Only the subject rules apply to them.
+            if grep -qE '^chore\(release\): v[0-9]' <<< "$subject"; then continue; fi
+            items="$(grep -cE "$item" <<< "$message" || true)"
+            if [ "$items" -eq 0 ]; then
+              echo "::error::Commit must list its work as changes lines: '- <type>(<scope>)?: <what> (SEMVER_...)', one per unit of work: '$subject'"
+              echo "   The highest item token is the commit's bump. Template: CONTRIBUTING.md"
+              status=1
+            fi
+            malformed="$(grep -E "$attempted" <<< "$message" | grep -cvE "$item" || true)"
+            if [ "$malformed" -gt 0 ]; then
+              echo "::error::Changes lines must match '- <type>(<scope>)?: <what> (SEMVER_...)' exactly (one token per line):"
+              grep -E "$attempted" <<< "$message" | grep -vE "$item" | sed 's/^/     /'
+              status=1
+            fi
+            if grep -qxE 'SEMVER_(MAJOR|MINOR|PATCH|NONE)' <<< "$message"; then
+              echo "::error::Standalone token lines are not allowed in '$subject' - the token belongs inside a changes line so it is never silently ignored"
+              status=1
+            fi
+          done < <(git log --no-merges --format='%B%x1e' "$base"..HEAD)
+          exit $status
+
+  test:
+    # windows-latest: the suite is verified on Windows (the same platform
+    # choice as the plugin's CI; the runtime's process pool, launcher
+    # discovery and bridge spawn are exercised identically here).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # A workflow file that does not parse fails silently at trigger time
+      # (a zero-job "failure" run), so every workflow edit is validated
+      # before it can merge.
+      - name: Validate workflow YAML
+        run: |
+          python -m pip install --quiet --disable-pip-version-check "pyyaml==6.0.2"
+          python scripts/validate-workflows.py
+
+      # The offline unit suite spawns Python (fake bridge + in-process bridge
+      # tests); point the test seam at the runner's interpreter explicitly.
+      - name: Resolve the Python interpreter for the test seams
+        shell: pwsh
+        run: |
+          $python = (Get-Command python).Source
+          # The keyring-backed credential store: the in-process bridge tests
+          # import vibe_file_keyring.py, which imports the keyring package.
+          # The runner's setup-python does not ship it (the real vibe runtime
+          # python does), so the test interpreter gets it explicitly.
+          python -m pip install --quiet --disable-pip-version-check keyring
+          "OPENCODE_VIBE_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install dependencies
+        working-directory: package
+        run: npm install --no-audit --no-fund
+
+      - name: Check formatting (prettier)
+        working-directory: package
+        run: npm run format:check
+
+      - name: Typecheck
+        working-directory: package
+        run: npm run typecheck
+
+      - name: Lint Python (ruff)
+        run: |
+          python -m pip install --quiet --disable-pip-version-check "ruff==0.17.6"
+          ruff check package
+
+      - name: Check Python formatting (ruff format)
+        run: ruff format --check package
+
+      - name: Lint JavaScript (eslint)
+        working-directory: package
+        run: npm run lint
+
+      - name: Unit tests (offline, no API spend)
+        working-directory: package
+        run: npm run test:unit
+
+      - name: Coverage gate (>= 95% lines AND >= 90% branches)
+        working-directory: package
+        run: npm run coverage:unit

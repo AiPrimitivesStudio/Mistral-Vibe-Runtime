@@ -1,0 +1,254 @@
+name: 01 - Continuous Delivery
+
+# CD does everything, in SEPARATE stages so they can never block each
+# other. Stage 1 (release): GitHub releases through STANDARD pull
+# requests - no actor ever pushes to main and no ruleset bypass exists; a
+# feature merge makes CD open a generated release pull request (the
+# version bump), and merging that pull request is what CD tags (tags sit
+# outside the branch ruleset by GitHub's own design) and cuts the GitHub
+# release from. Stage 2 (publish): the npm publish of the tagged
+# version, in its own job - an npm outage, an already-published version
+# or a publish policy change can never undo or block the release ledger.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump level (auto = derive from the commits since the last release)"
+        type: choice
+        options: [auto, major, minor, patch]
+        default: auto
+
+# One release at a time: a queued run recomputes the version after the
+# previous one finishes, so tags can never collide.
+concurrency:
+  group: cd-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  ci:
+    # The full CI gates (typecheck, unit suite, coverage) must pass before
+    # anything ships.
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # tags, releases and the generated release pull request
+      pull-requests: write # open and list the generated release pull request
+    outputs:
+      tagged: ${{ steps.tag.outputs.tagged }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history + tags for the semver computation
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Compute the release mode and version
+        run: |
+          set -euo pipefail
+          bump="${{ inputs.bump || 'auto' }}"
+          latest="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+          seed="$(cd package && node -p "require('./package.json').version")"
+          # The latest v* tag is the release ledger; package.json is the
+          # seed before the first tag exists.
+          base="$seed"
+          if [ -n "$latest" ]; then base="${latest#v}"; fi
+          # The release range's commit messages feed both the semver bump
+          # and the release notes (scripts/release-notes.mjs extracts the
+          # itemized changes lines), so the log is always computed.
+          log="$(git log --format='%B' ${latest:+$latest..}HEAD)"
+          echo "$log" | node scripts/release-notes.mjs > "$RUNNER_TEMP/release-changes.md"
+          # Standard-PR release model: NOTHING ever pushes to main and no
+          # ruleset bypass exists. A feature merge makes CD OPEN a generated
+          # release pull request (the version bump) that passes the same
+          # checks as any pull request; merging that release pull request
+          # is what this run tags - its range then carries the generated
+          # "chore(release): vX.Y.Z" commit and package.json already holds
+          # that version.
+          if echo "$log" | grep -qE '^chore\(release\): v[0-9]'; then
+            echo "release-merge detected: tagging $seed"
+            {
+              echo "RELEASE_MODE=tag"
+              echo "NEXT_VERSION=$seed"
+              echo "NEXT_TAG=v$seed"
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "RELEASE_MODE=pr" >> "$GITHUB_ENV"
+          if [ "$bump" = "auto" ]; then
+            # Itemized-token policy: tokens only count inside changes lines
+            # ('- <type>(<scope>)?: <what> (SEMVER_...)'); the highest token in
+            # the release range wins; no tokens (direct pushes) -> patch.
+            # SEMVER_NONE marks repo/pipeline work that never affects the
+            # published package: it never bumps the version, and a range
+            # whose changes lines are ALL SEMVER_NONE produces no release.
+            item='^- (feat|fix|chore|docs|test|refactor|perf|ci|build|style)(\([a-z0-9._/-]+\))?: .+ \(SEMVER_'
+            if echo "$log" | grep -qE "${item}MAJOR\)"; then bump=major
+            elif echo "$log" | grep -qE "${item}MINOR\)"; then bump=minor
+            elif echo "$log" | grep -qE "${item}PATCH\)"; then bump=patch
+            elif echo "$log" | grep -qE "${item}NONE\)"; then
+              echo "Nothing to release: only SEMVER_NONE changes since ${latest:-the seed}."
+              echo "SKIP_RELEASE=true" >> "$GITHUB_ENV"
+              exit 0
+            else
+              bump=patch
+            fi
+          fi
+          IFS='.' read -r major minor patch <<< "$base"
+          case "$bump" in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            patch) next="$major.$minor.$((patch + 1))" ;;
+          esac
+          echo "base=$base bump=$bump next=$next"
+          {
+            echo "NEXT_VERSION=$next"
+            echo "NEXT_TAG=v$next"
+          } >> "$GITHUB_ENV"
+          # Nothing to release when HEAD already is the tagged release (a
+          # clean seed push, or a re-run): skip the release pull request.
+          if [ -n "$latest" ] && [ "$(git rev-list --count "$latest..HEAD")" -eq 0 ]; then
+            echo "Nothing to release: HEAD is already the $latest release."
+            echo "SKIP_RELEASE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Guard against a newer push having landed
+        id: guard
+        run: |
+          git fetch origin main
+          if [ "$(git rev-parse origin/main)" = "${{ github.sha }}" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            # A newer push already landed; its run releases a range that
+            # includes this commit, so nothing is lost by skipping here.
+            echo "origin/main moved past this sha; a newer run owns the release. Skipping."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the release pull request
+        if: steps.guard.outputs.current == 'true' && env.RELEASE_MODE == 'pr' && env.SKIP_RELEASE != 'true'
+        run: |
+          set -euo pipefail
+          # One release in flight at a time: while a release pull request is
+          # open, later feature merges skip (the queued CD run for the next
+          # merge recomputes after it lands, so nothing is lost).
+          if gh pr list --state open --json headRefName --limit 100 | grep -q '"release/'; then
+            echo "A release pull request is already open; the next merge recomputes after it lands."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # -B + force push: the release branch is fully CD-owned, so a
+          # stale branch left behind by a closed (unmerged) release pull
+          # request must never block the next attempt.
+          git checkout -B "release/v$NEXT_VERSION"
+          npm version "$NEXT_VERSION" --no-git-tag-version --prefix package
+          git add package/package.json package/package-lock.json
+          git commit -m "chore(release): $NEXT_TAG"
+          git push --force origin "release/v$NEXT_VERSION"
+          # The pull request body is composed through a file: multi-line
+          # strings built inside a YAML block scalar cannot contain
+          # column-0 lines (they would end the block and invalidate the
+          # workflow file).
+          body_file="$RUNNER_TEMP/release-pr-body.md"
+          {
+            echo "Machine-generated by CD. Merging this pull request tags $NEXT_TAG and cuts the GitHub release - nothing is ever pushed to main outside a pull request. The changes being released were already reviewed in their feature pull requests:"
+            if [ -s "$RUNNER_TEMP/release-changes.md" ]; then
+              echo
+              cat "$RUNNER_TEMP/release-changes.md"
+            fi
+          } > "$body_file"
+          gh pr create \
+            --title "chore(release): $NEXT_TAG" \
+            --head "release/v$NEXT_VERSION" \
+            --base main \
+            --body-file "$body_file"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Tag the release merge and cut the GitHub release
+        id: tag
+        if: steps.guard.outputs.current == 'true' && env.RELEASE_MODE == 'tag'
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "$NEXT_TAG" >/dev/null; then
+            echo "$NEXT_TAG already exists; nothing to do."
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Tags are deliberately outside the branch ruleset (GitHub treats
+          # tag protection as a separate setting): the release pull request
+          # IS the review for this release.
+          git tag "$NEXT_TAG"
+          git push origin "$NEXT_TAG"
+          {
+            echo "tag=$NEXT_TAG"
+            echo "tagged=true"
+          } >> "$GITHUB_OUTPUT"
+          # The notes lead with the itemized changes lines extracted from the
+          # release range's commit messages (the same lines that drove the
+          # semver bump), then the install instructions; --generate-notes
+          # still appends the full commit list and the compare link. The
+          # notes are composed through a file: multi-line strings built
+          # inside a YAML block scalar cannot contain column-0 lines.
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          {
+            if [ -s "$RUNNER_TEMP/release-changes.md" ]; then
+              echo "## What changed"
+              cat "$RUNNER_TEMP/release-changes.md"
+              echo
+            fi
+            echo "Install with npm: npm install @aiprimitivesstudio/mistral-vibe-runtime@$NEXT_VERSION"
+          } > "$notes_file"
+          gh release create "$NEXT_TAG" \
+            --title "$NEXT_TAG" \
+            --notes-file "$notes_file" \
+            --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    # Stage 2 of CD: the npm publish of the release Stage 1 just tagged,
+    # in its own job so an npm problem (outage, a version that already
+    # exists, a publish policy change) can never undo or block the
+    # GitHub release that already landed. Trusted publishing (OIDC):
+    # npm >= 11.5, hence node 24. Publishing to npm BEFORE any consumer
+    # release references this version is the split's hard ordering: the
+    # plugin and the server resolve this package from the registry.
+    needs: release
+    if: needs.release.outputs.tagged == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Publish the tagged version to npm
+        working-directory: package
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "${{ needs.release.outputs.tag }}" ]; then
+            echo "::error::Refusing to publish: ${{ needs.release.outputs.tag }} does not match package.json version $version"
+            exit 1
+          fi
+          cp ../LICENSE .
+          npm publish --provenance --access public --tag latest
