@@ -46,6 +46,7 @@ instead of fixing it in CI - run the `--write` variants before pushing:
 # run from package/ (the npm workspace; the ruff config sits there too)
 npm run format:check  # REQUIRED: JS/TS formatting (prettier; fix: npm run format)
 npm run typecheck      # REQUIRED: tsc --noEmit
+npm run build          # REQUIRED: the compiled dist/ artifact (the publish surface)
 npm run test:unit      # REQUIRED: offline unit suite, no API spend
 npm run coverage:unit  # REQUIRED: c8 gate >= 95% lines AND >= 90% branches
 ruff check .           # REQUIRED: Python lint (config: ruff.toml, same folder)
