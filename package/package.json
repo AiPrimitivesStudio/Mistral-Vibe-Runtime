@@ -25,17 +25,41 @@
   "description": "The Mistral Vibe runtime library: the bridge process pool, the account model, the auto router and the login machinery shared by the opencode plugin and the OpenAI server daemon",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./config": "./src/config.ts",
-    "./auto": "./src/auto.ts",
-    "./efforts": "./src/efforts.ts",
-    "./protocol": "./src/protocol.ts",
-    "./process": "./src/process.ts",
-    "./runtime": "./src/runtime.ts",
-    "./accounts": "./src/accounts.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "default": "./dist/config.js"
+    },
+    "./auto": {
+      "types": "./dist/auto.d.ts",
+      "default": "./dist/auto.js"
+    },
+    "./efforts": {
+      "types": "./dist/efforts.d.ts",
+      "default": "./dist/efforts.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./process": {
+      "types": "./dist/process.d.ts",
+      "default": "./dist/process.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    },
+    "./accounts": {
+      "types": "./dist/accounts.d.ts",
+      "default": "./dist/accounts.js"
+    }
   },
   "files": [
-    "src",
+    "dist",
     "README.md",
     "LICENSE"
   ],
@@ -43,6 +67,8 @@
     "access": "public"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json && node ./scripts/stage-artifact.mjs",
+    "prepack": "npm run build",
     "test": "node --import ./test/loader.mjs --experimental-transform-types --test \"test/*.test.mjs\"",
     "test:unit": "node --import ./test/loader.mjs --experimental-transform-types --test \"test/unit*.test.mjs\"",
     "coverage:unit": "c8 --check-coverage --lines 95 --branches 90 --all --include \"src/**/*.ts\" --reporter=text --reporter=text-summary node --import ./test/loader.mjs --experimental-transform-types --test \"test/unit*.test.mjs\"",
@@ -67,5 +93,6 @@
     "typescript": "^5.9.0",
     "typescript-eslint": "^8.74.0"
   },
-  "main": "./src/index.ts"
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts"
 }
