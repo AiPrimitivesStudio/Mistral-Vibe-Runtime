@@ -85,6 +85,23 @@ jobs:
             } >> "$GITHUB_ENV"
             exit 0
           fi
+          # THE SEED CASE (uniform across all repos): when the tag ledger is
+          # EMPTY, the release confirms the package.json version itself -
+          # RELEASE_MODE=tag, NEXT_VERSION=<the package.json version>. The
+          # initial commit's changes lines describe the package's BIRTH, not
+          # a breaking change from a previous version (there is none), so
+          # no bump is computed on top of the seed; the changes-lines bump
+          # applies only from the second release on, when the ledger has a
+          # tag to range from.
+          if [ -z "$latest" ]; then
+            echo "first release detected: confirming the seed version $seed"
+            {
+              echo "RELEASE_MODE=tag"
+              echo "NEXT_VERSION=$seed"
+              echo "NEXT_TAG=v$seed"
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
           echo "RELEASE_MODE=pr" >> "$GITHUB_ENV"
           if [ "$bump" = "auto" ]; then
             # Itemized-token policy: tokens only count inside changes lines
@@ -154,7 +171,16 @@ jobs:
           # request must never block the next attempt.
           git checkout -B "release/v$NEXT_VERSION"
           npm version "$NEXT_VERSION" --no-git-tag-version --prefix package
-          git add package/package.json package/package-lock.json
+          git add package/package.json
+          # THE LOCKFILE IS CONDITIONAL (uniform across all repos): the
+          # release stage never assumes a lockfile - a repo may or may not
+          # carry one (the plugin has one, the runtime does not, each new
+          # repo decides at its birth). The unconditional form crashed the
+          # seed run: "fatal: pathspec 'package/package-lock.json' did not
+          # match any files".
+          if [ -f package/package-lock.json ]; then
+            git add package/package-lock.json
+          fi
           git commit -m "chore(release): $NEXT_TAG"
           git push --force origin "release/v$NEXT_VERSION"
           # The pull request body is composed through a file: multi-line
