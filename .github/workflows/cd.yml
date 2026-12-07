@@ -276,5 +276,8 @@ jobs:
             echo "::error::Refusing to publish: ${{ needs.release.outputs.tag }} does not match package.json version $version"
             exit 1
           fi
-          cp ../LICENSE .
+          # The prepack script runs the build (tsc into dist/ plus the
+          # artifact staging: the Python files alongside the compiled JS,
+          # and the root README/LICENSE staged as gitignored copies), so
+          # the packed tree is the complete compiled artifact.
           npm publish --provenance --access public --tag latest

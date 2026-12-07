@@ -16,7 +16,7 @@ The Mistral Vibe runtime library: the TypeScript and Python core that executes M
 
 ## The public surface
 
-Per-module subpaths, each the raw TypeScript module (the package ships `.ts`; hosts transform it at load or bundle it at build):
+Per-module subpaths, each the compiled module under `dist/` (JavaScript with its `.d.ts` declaration and a source map; the package is built before every publish, so plain-node consumers load it without any type stripping - raw TypeScript never ships):
 
 ```json
 {
@@ -48,6 +48,7 @@ cd package
 npm install
 npm run test:unit     # offline gate; no API spend
 npm run typecheck
+npm run build        # the compiled dist/ artifact (the publish surface)
 npm run coverage:unit # c8 gate: >= 95% lines AND >= 90% branches
 npm run test:e2e     # spends real Vibe tokens (the bridge suites), on demand
 ```
