@@ -1,0 +1,467 @@
+"""Unit tests for bridge.py error reporting. Run by bridge.errors.test.mjs."""
+
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BRIDGE = os.path.normpath(os.path.join(HERE, "..", "src", "bridge.py"))
+
+failures = []
+
+
+def check(name, condition, detail=""):
+    status = "PASS" if condition else "FAIL"
+    print(f"{status} {name}" + ("" if condition or detail == "" else f": {detail}"))
+    if not condition:
+        failures.append(name)
+
+
+def main():
+    spec = importlib.util.spec_from_file_location("bridge_under_test", BRIDGE)
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+
+    # 1. The real exception text must reach the user, not a canned mask.
+    result = bridge.bridge_error_message(Exception('HTTP 402: {"message":"billing_api_budget_exhausted"}'))
+    check("real exception text is preserved", "billing_api_budget_exhausted" in result["message"], result)
+    check("no canned installation mask", "Check the Vibe installation" not in result["message"], result)
+    check("exception class name is preserved", "Exception" in result["message"], result)
+
+    # 2. HTTP status codes pass through so OpenCode can show them.
+    class WithStatus(Exception):
+        status_code = 402
+
+        def __str__(self):
+            return "quota exceeded"
+
+    result = bridge.bridge_error_message(WithStatus())
+    check("http status passes through", result.get("status") == 402, result)
+    check("status error text is preserved", "quota exceeded" in result["message"], result)
+
+    # 3. Credentials leaked into an exception must be redacted.
+    leaked = Exception("auth failed for key mstrl_SuperSecretToken_123 header Bearer abc.def.ghi junk sk-xyz")
+    result = bridge.bridge_error_message(leaked)
+    check("raw api key redacted", "SuperSecretToken" not in result["message"], result)
+    check("bearer token redacted", "abc.def.ghi" not in result["message"], result)
+    check("sk token redacted", "sk-xyz" not in result["message"], result)
+    check("non-secret text survives redaction", "auth failed" in result["message"], result)
+
+    # 4. The no-credential message must say what was actually checked.
+    message = bridge.no_credential_message()
+    check("mentions MISTRAL_API_KEY", "MISTRAL_API_KEY" in message, message)
+    check("mentions VIBE_CLI_OIDC_ENABLED", "VIBE_CLI_OIDC_ENABLED" in message, message)
+    check("mentions keyring backend", "keyring" in message.lower(), message)
+    check("still actionable", "/opencode-mistral-vibe:accounts login <account>" in message, message)
+
+    # 5. The crash path must emit the real error even when the diagnostics
+    #    dump cannot be written, and the dump itself must be redacted.
+    import contextlib
+    import io
+    import pathlib
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False) as blocker:
+        blocker.write(b"")
+    original_dump = getattr(bridge, "crash_dump_path", None)
+    captured = io.StringIO()
+    try:
+        raise RuntimeError("real bridge failure")
+    except RuntimeError as error:
+        # A file used as a directory parent: every mkdir/write below it fails.
+        bridge.crash_dump_path = lambda: pathlib.Path(blocker.name) / "nested" / "opencode-mistral-vibe-errors.log"
+        try:
+            with contextlib.redirect_stdout(captured):
+                bridge.report_crash(error)  # must not raise despite the unwritable dump location
+        finally:
+            if original_dump is None:
+                del bridge.crash_dump_path
+            else:
+                bridge.crash_dump_path = original_dump
+    emitted = captured.getvalue()
+    check("crash path emits the real error when the dump fails", "real bridge failure" in emitted, emitted)
+
+    dump_dir = tempfile.mkdtemp()
+    dump_path = pathlib.Path(dump_dir) / "opencode-mistral-vibe-errors.log"
+    captured = io.StringIO()
+    try:
+        raise RuntimeError("auth failed for key mstrl_SecretKey_123 header Bearer abc.def.ghi")
+    except RuntimeError as error:
+        bridge.crash_dump_path = lambda: dump_path
+        try:
+            with contextlib.redirect_stdout(captured):
+                bridge.report_crash(error)
+        finally:
+            if original_dump is None:
+                del bridge.crash_dump_path
+            else:
+                bridge.crash_dump_path = original_dump
+    text = dump_path.read_text(encoding="utf-8")
+    check("crash dump keeps the real error", "auth failed" in text, text)
+    check("crash dump redacts api keys", "SecretKey" not in text, text)
+    check("crash dump redacts bearer tokens", "abc.def.ghi" not in text, text)
+    check("crash dump records the status code", "status_code=" in text, text)
+    emitted = captured.getvalue()
+    check("crash path emits the redacted error", "auth failed" in emitted and "SecretKey" not in emitted, emitted)
+
+    # 6. Raw OIDC JWTs (no Bearer prefix) must be redacted too.
+    leaked = Exception(
+        "rejected token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    result = bridge.bridge_error_message(leaked)
+    check("raw jwt redacted without bearer prefix", "SflKxw" not in result["message"], result)
+    check("non-secret text survives jwt redaction", "rejected token" in result["message"], result)
+
+    # 7. The Authorization swap must fail with a real cause on malformed headers.
+    try:
+        bridge.extract_oidc_token({"Authorization": "Token abc"})
+        check("malformed authorization rejected", False, "no error raised")
+    except ValueError as error:
+        check("malformed authorization rejected with real cause", "Authorization" in str(error), str(error))
+    try:
+        bridge.extract_oidc_token({})
+        check("missing authorization rejected", False, "no error raised")
+    except ValueError as error:
+        check("missing authorization rejected with real cause", "missing" in str(error).lower(), str(error))
+    headers = {"Authorization": "Bearer live-token", "x-other": "y"}
+    check(
+        "valid bearer token extracted and removed from headers",
+        bridge.extract_oidc_token(headers) == "live-token" and "Authorization" not in headers,
+        headers,
+    )
+
+    # 8. Credential awaits must be bounded so a hang surfaces as a real timeout.
+    import asyncio as _asyncio
+
+    async def _hang():
+        await _asyncio.sleep(30)
+
+    try:
+        _asyncio.run(bridge.bounded(_hang(), 0.05))
+        check("hanging credential await is bounded", False, "no timeout raised")
+    except TimeoutError:
+        check("hanging credential await is bounded", True)
+
+    # 9. The completion metadata must route billing to the Vibe plan.
+    metadata = bridge.completion_metadata("3.1.3")
+    check("metadata routes billing to the vibe plan", metadata.get("call_source") == "vibe_code", metadata)
+    check("metadata identifies the client", metadata.get("client_name") == "opencode-mistral-vibe", metadata)
+    check("metadata pins the release", metadata.get("agent_version") == "3.1.3", metadata)
+
+    # 10. An OIDC failure must carry an observed network diagnostic, because
+    #     mistral-vibe's _resolve_id_token swallows the real cause
+    #     ("raise OidcError(...) from None"): a bare OidcError hides the
+    #     offline/refused/hung root cause from the user.
+    async def _oidc_boom():
+        raise ValueError("original cause")
+
+    try:
+        _asyncio.run(bridge.oidc_with_diagnosis(_oidc_boom(), "not a url"))
+        check("oidc failures are enriched, not passed through bare", False, "no error raised")
+    except ValueError as error:
+        message = str(error)
+        check("oidc failure keeps the real error", "original cause" in message, message)
+        check("oidc failure carries a network diagnostic", "network check" in message, message)
+
+    async def _oidc_ok():
+        return 42
+
+    check(
+        "oidc_with_diagnosis passes success through untouched",
+        _asyncio.run(bridge.oidc_with_diagnosis(_oidc_ok(), "https://x.example")) == 42,
+    )
+
+    # 15. The no-credential message names the account credential store when
+    #     VIBE_FILE_KEYRING_PATH is set, so a failed account self-identifies
+    #     (multi-account: which store came up empty must be visible).
+    _original15 = os.environ.get("VIBE_FILE_KEYRING_PATH")
+    os.environ["VIBE_FILE_KEYRING_PATH"] = "C:/vibe/file_keyring.work.json"
+    try:
+        message = bridge.no_credential_message()
+        check("no-credential message names the account store", "file_keyring.work.json" in message, message)
+        check(
+            "account store message keeps the login hint",
+            "/opencode-mistral-vibe:accounts login <account>" in message,
+            message,
+        )
+    finally:
+        if _original15 is None:
+            del os.environ["VIBE_FILE_KEYRING_PATH"]
+        else:
+            os.environ["VIBE_FILE_KEYRING_PATH"] = _original15
+
+    _original15b = os.environ.pop("VIBE_FILE_KEYRING_PATH", None)
+    try:
+        message = bridge.no_credential_message()
+        check("no store path named when the env is unset", "file_keyring.work.json" not in message, message)
+    finally:
+        if _original15b is not None:
+            os.environ["VIBE_FILE_KEYRING_PATH"] = _original15b
+
+    # 12. Rate-limit response headers must cross the wire so OpenCode can
+    #     honor Mistral's Retry-After: allowlisted names only, lowercased,
+    #     with the request URL. Nothing else from the response crosses -
+    #     response headers can carry values (cookies, content metadata)
+    #     that have no business leaving the bridge.
+
+    class _FakeRequest:
+        url = "https://api.mistral.ai/v1/chat/completions"
+
+    class _FakeResponse:
+        status_code = 429
+        request = _FakeRequest()
+        headers = {
+            "Retry-After": "5",
+            "retry-after-ms": "5000",
+            "x-ratelimit-limit-req-minute": "60",
+            "X-Ratelimit-Remaining-req-minute": "0",
+            "ratelimitbysize-remaining": "12",
+            "x-request-id": "req-abc",
+            "Set-Cookie": "secret-cookie",
+            "Content-Type": "application/json",
+        }
+
+    class _SdkLikeError(Exception):
+        raw_response = _FakeResponse()
+
+        def __str__(self):
+            return "API error occurred: Status 429. Body: {'code': '1300'}"
+
+    result = bridge.bridge_error_message(_SdkLikeError())
+    check("429 status still passes through", result.get("status") == 429, result)
+    check("message keeps the real error", "Status 429" in result["message"], result)
+    forwarded = result.get("headers")
+    check("retry-after forwarded lowercased", forwarded.get("retry-after") == "5", forwarded)
+    check("retry-after-ms forwarded", forwarded.get("retry-after-ms") == "5000", forwarded)
+    check(
+        "x-ratelimit headers forwarded lowercased",
+        forwarded.get("x-ratelimit-limit-req-minute") == "60"
+        and forwarded.get("x-ratelimit-remaining-req-minute") == "0",
+        forwarded,
+    )
+    check("ratelimitbysize headers forwarded", forwarded.get("ratelimitbysize-remaining") == "12", forwarded)
+    check("request id forwarded", forwarded.get("x-request-id") == "req-abc", forwarded)
+    check(
+        "non-allowlisted headers never cross the wire",
+        "set-cookie" not in forwarded and "content-type" not in forwarded,
+        forwarded,
+    )
+    check("request url passes through", result.get("url") == "https://api.mistral.ai/v1/chat/completions", result)
+
+    class _SecondsOnlyResponse:
+        status_code = 429
+        request = _FakeRequest()
+        headers = {"Retry-After": "7"}
+
+    class _SecondsOnlyError(Exception):
+        raw_response = _SecondsOnlyResponse()
+
+        def __str__(self):
+            return "limited"
+
+    result = bridge.bridge_error_message(_SecondsOnlyError())
+    check(
+        "seconds-only retry-after forwarded verbatim (no pre-parsing)",
+        result.get("headers") == {"retry-after": "7"},
+        result,
+    )
+
+    result = bridge.bridge_error_message(Exception("no response on me"))
+    check("errors without a response carry no headers", "headers" not in result, result)
+    check("errors without a response carry no url", "url" not in result, result)
+
+    # 13. A real 429 must leave a complete record on disk: the crash dump
+    #     (opencode-mistral-vibe-errors.log) is the passive T5 witness. It must record
+    #     the REAL http status (SDKError keeps it on raw_response, not on
+    #     the exception), the allowlisted rate-limit headers (Retry-After
+    #     evidence) and the request url - never other response headers.
+    dump_429 = pathlib.Path(dump_dir) / "bridge-429.txt"
+    captured_429 = io.StringIO()
+    try:
+        raise _SdkLikeError()
+    except _SdkLikeError as error:
+        bridge.crash_dump_path = lambda: dump_429
+        try:
+            with contextlib.redirect_stdout(captured_429):
+                bridge.report_crash(error)  # must not raise despite the unwritable dump location
+        finally:
+            if original_dump is None:
+                del bridge.crash_dump_path
+            else:
+                bridge.crash_dump_path = original_dump
+    text_429 = dump_429.read_text(encoding="utf-8")
+    check("crash dump records the real http status", "status_code=429" in text_429, text_429)
+    check(
+        "crash dump records forwarded rate-limit headers",
+        "retry-after" in text_429 and "x-ratelimit-remaining-req-minute" in text_429,
+        text_429,
+    )
+    check("crash dump keeps the request id", "x-request-id" in text_429, text_429)
+    check(
+        "crash dump never records non-allowlisted headers",
+        "set-cookie" not in text_429 and "content-type" not in text_429,
+        text_429,
+    )
+    check("crash dump records the request url", "url=https://api.mistral.ai/v1/chat/completions" in text_429, text_429)
+    emitted_429 = captured_429.getvalue()
+    check(
+        "crash path emits the error event with the forwarded headers",
+        '"retry-after"' in emitted_429 and '"status":429' in emitted_429.replace(" ", ""),
+        emitted_429,
+    )
+
+    # 14. The diagnostics dump is a plugin-prefixed, size-bounded rotating
+    #     log. The name must carry the plugin prefix so the file is visibly
+    #     ours inside the shared ~/.vibe store (not the vibe CLI's own
+    #     artifact), and rotation must keep the total footprint bounded:
+    #     when the current file reaches DUMP_MAX_BYTES it shifts to .1 and
+    #     every rotation drops the oldest copy at DUMP_ROTATIONS.
+    dump_name = bridge.crash_dump_path().name
+    check("dump name carries the plugin prefix", dump_name == "opencode-mistral-vibe-errors.log", dump_name)
+    check(
+        "dump lives in the shared ~/.vibe store",
+        bridge.crash_dump_path().parent.name == ".vibe",
+        bridge.crash_dump_path(),
+    )
+
+    rot_dir = tempfile.mkdtemp()
+    rot_path = pathlib.Path(rot_dir) / "opencode-mistral-vibe-errors.log"
+    original_max = bridge.DUMP_MAX_BYTES
+    original_rotations = bridge.DUMP_ROTATIONS
+    original_path_fn = bridge.crash_dump_path
+    bridge.DUMP_MAX_BYTES = 100
+    bridge.DUMP_ROTATIONS = 3
+    bridge.crash_dump_path = lambda: rot_path
+    try:
+        # Round 1: current file already oversized, with .1/.2 rotated copies
+        # in place. The write must rotate, not append.
+        rot_path.write_text("x" * 150, encoding="utf-8")
+        rot_path.with_name(rot_path.name + ".1").write_text("old-1", encoding="utf-8")
+        rot_path.with_name(rot_path.name + ".2").write_text("old-2", encoding="utf-8")
+        try:
+            raise RuntimeError("rotation probe one")
+        except RuntimeError as error:
+            with contextlib.redirect_stdout(io.StringIO()):
+                bridge.report_crash(error)
+        check(
+            "fresh record goes to the current file",
+            "rotation probe one" in rot_path.read_text(encoding="utf-8"),
+            rot_path,
+        )
+        check(
+            "oversized current file rotated to .1",
+            rot_path.with_name(rot_path.name + ".1").read_text(encoding="utf-8") == "x" * 150,
+            rot_path.with_name(rot_path.name + ".1"),
+        )
+        check(
+            "rotation shifts .1 to .2",
+            rot_path.with_name(rot_path.name + ".2").read_text(encoding="utf-8") == "old-1",
+            rot_path.with_name(rot_path.name + ".2"),
+        )
+        check(
+            "rotation shifts .2 to .3",
+            rot_path.with_name(rot_path.name + ".3").read_text(encoding="utf-8") == "old-2",
+            rot_path.with_name(rot_path.name + ".3"),
+        )
+
+        # Round 2: another oversized record rotates again and DROPS the
+        # oldest copy - the footprint can never grow past the cap.
+        rot_path.write_text("y" * 150, encoding="utf-8")
+        try:
+            raise RuntimeError("rotation probe two")
+        except RuntimeError as error:
+            with contextlib.redirect_stdout(io.StringIO()):
+                bridge.report_crash(error)
+        remaining = sorted(path.name for path in pathlib.Path(rot_dir).iterdir())
+        check("rotation keeps the footprint bounded", len(remaining) == 4, remaining)
+        check(
+            "rotation drops the oldest copy",
+            all("old-2" not in path.read_text(encoding="utf-8") for path in pathlib.Path(rot_dir).iterdir()),
+            remaining,
+        )
+        check(
+            "oldest survivors shift down",
+            rot_path.with_name(rot_path.name + ".3").read_text(encoding="utf-8") == "old-1"
+            and rot_path.with_name(rot_path.name + ".1").read_text(encoding="utf-8") == "y" * 150,
+            remaining,
+        )
+        check(
+            "second fresh record written to the current file",
+            "rotation probe two" in rot_path.read_text(encoding="utf-8"),
+            rot_path,
+        )
+    finally:
+        bridge.DUMP_MAX_BYTES = original_max
+        bridge.DUMP_ROTATIONS = original_rotations
+        bridge.crash_dump_path = original_path_fn
+        __import__("shutil").rmtree(rot_dir, ignore_errors=True)
+
+    # 16. The budget parser turns one billing/budget payload into the bridge's
+    #     budget event. vibe_budget is read first, api_budget is the fallback
+    #     (the same reading mistral-usage uses); usage_percentage and
+    #     initial_budget must both be finite numbers - a malformed response is
+    #     a real ValueError naming them, never a defaulted or masked figure.
+    payload = {
+        "vibe_budget": {"usage_percentage": 42.5, "initial_budget": 10, "currency": "USD", "reset_at": 1798761599}
+    }
+    event = bridge.budget_event(payload)
+    check(
+        "budget happy path is the exact typed event",
+        event
+        == {
+            "type": "budget",
+            "usage_percentage": 42.5,
+            "initial_budget": 10,
+            "currency": "USD",
+            "reset_at": 1798761599,
+        },
+        event,
+    )
+    event = bridge.budget_event({"api_budget": {"usage_percentage": 7, "initial_budget": 30}})
+    check("api_budget is the fallback shape", event["usage_percentage"] == 7 and event["initial_budget"] == 30, event)
+    check("absent currency stays absent", "currency" not in event, event)
+    check("absent reset_at stays absent", "reset_at" not in event, event)
+    payload = {
+        "vibe_budget": {
+            "usage_percentage": 1,
+            "initial_budget": 2,
+            "currency": "EUR",
+            "reset_at": "2026-12-31T00:00:00Z",
+        },
+        "api_budget": {"usage_percentage": 9, "initial_budget": 9},
+    }
+    event = bridge.budget_event(payload)
+    check("vibe_budget wins over api_budget", event["usage_percentage"] == 1 and event["initial_budget"] == 2, event)
+    check("string reset_at passes through verbatim", event["reset_at"] == "2026-12-31T00:00:00Z", event)
+    check("string currency passes through verbatim", event["currency"] == "EUR", event)
+
+    malformed = [
+        ("empty payload", {}),
+        ("empty detail", {"vibe_budget": {}}),
+        ("missing usage_percentage", {"vibe_budget": {"initial_budget": 10}}),
+        ("missing initial_budget", {"vibe_budget": {"usage_percentage": 42.5}}),
+        ("null usage_percentage", {"vibe_budget": {"usage_percentage": None, "initial_budget": 10}}),
+        ("string usage_percentage", {"vibe_budget": {"usage_percentage": "42.5", "initial_budget": 10}}),
+        ("boolean initial_budget", {"vibe_budget": {"usage_percentage": 42.5, "initial_budget": True}}),
+        ("nan usage_percentage", {"vibe_budget": {"usage_percentage": float("nan"), "initial_budget": 10}}),
+        ("infinite initial_budget", {"vibe_budget": {"usage_percentage": 42.5, "initial_budget": float("infinity")}}),
+    ]
+    for name, payload in malformed:
+        try:
+            bridge.budget_event(payload)
+            check(f"malformed budget payload raises the real ValueError: {name}", False, "no ValueError raised")
+        except ValueError as error:
+            check(
+                f"malformed budget payload raises the real ValueError: {name}",
+                str(error) == "Budget response must include finite usage_percentage and initial_budget",
+                str(error),
+            )
+
+    if failures:
+        print(f"FAILED: {len(failures)}")
+        sys.exit(1)
+    print("ALL PASS")
+
+
+if __name__ == "__main__":
+    main()
