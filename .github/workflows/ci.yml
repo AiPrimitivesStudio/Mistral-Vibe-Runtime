@@ -117,6 +117,13 @@ jobs:
         working-directory: package
         run: npm run typecheck
 
+      # The compiled artifact is the publish surface: the build must pass
+      # before anything merges, exactly like the strict noEmit check above
+      # it (the typecheck guards the SOURCE, this guards the ARTIFACT).
+      - name: Build (the compiled dist artifact)
+        working-directory: package
+        run: npm run build
+
       - name: Lint Python (ruff)
         run: |
           python -m pip install --quiet --disable-pip-version-check "ruff==0.17.6"
