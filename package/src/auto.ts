@@ -191,6 +191,22 @@ export function noteRateLimit(
   }
 }
 
+/**
+ * Record a live 402 from the account that served it. On this bridge every
+ * completion is plan-billed (call_source "vibe_code"), so a 402 means that
+ * account's Vibe plan budget is exhausted right now: the snapshot is
+ * overwritten (a live answer supersedes any stale fetch or error) so the
+ * account sorts lowest on the very next selection instead of being re-picked
+ * on stale data. Exhaustion is not a refusal and not a rate limit: no
+ * cooldown is set, and when every account is exhausted the real 402 still
+ * surfaces to the user (never masked).
+ */
+export function noteBudgetExhausted(accountId: string, now: number = Date.now()): void {
+  const state = stateFor(accountId)
+  state.budget = { remaining: 0, fetchedAt: now }
+  delete state.budgetError
+}
+
 // --- the selection policy (pure) ---
 
 const mainFirst = (a: SelectInput, b: SelectInput): number => (a.main === b.main ? 0 : a.main ? -1 : 1)
