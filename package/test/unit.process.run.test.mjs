@@ -13,7 +13,7 @@ process.env.FAKE_BRIDGE_WARM_PID_FILE = join(tmpdir(), `fake-bridge-warm-${proce
 
 const { vibePython } = await import("./helpers.mjs")
 const { resolveConfig } = await import("../src/config.ts")
-const { autoState, resetAutoState } = await import("../src/auto.ts")
+const { autoState, recordBudget, resetAutoState } = await import("../src/auto.ts")
 
 const { run, python, configure, shutdown, environment } = await import("../src/process.ts")
 configure({
@@ -134,6 +134,29 @@ test("a 429 without an account records the default account's cooldown", async ()
     (error) => APICallError.isInstance(error) && error.statusCode === 429,
   )
   assert.ok(autoState("default").cooldownUntil > before, "the keyless 429 lands on the default account")
+})
+
+test("a 402 error event marks only the serving account's budget exhausted", async () => {
+  resetAutoState()
+  const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
+  recordBudget("mistral-vibe-a", { remaining: 500 }, Date.now() - 1000)
+  await assert.rejects(
+    run(generate("bridge-error"), collect().emit, new AbortController().signal, accountA),
+    (error) => APICallError.isInstance(error) && error.statusCode === 402,
+  )
+  const a = autoState("mistral-vibe-a")
+  assert.equal(a.budget?.remaining, 0, "the live 402 overwrites the stale snapshot")
+  assert.equal(a.cooldownUntil, 0, "exhaustion is not a rate-limit cooldown")
+  assert.equal(autoState("mistral-vibe-b").budget, undefined, "account B must stay untouched")
+})
+
+test("a 402 without an account records the default account's exhaustion", async () => {
+  resetAutoState()
+  await assert.rejects(
+    run(generate("bridge-error"), collect().emit, new AbortController().signal),
+    (error) => APICallError.isInstance(error) && error.statusCode === 402,
+  )
+  assert.equal(autoState("default").budget?.remaining, 0, "the keyless 402 lands on the default account")
 })
 
 test("run() resolves a budget request with the terminal budget event", async () => {
