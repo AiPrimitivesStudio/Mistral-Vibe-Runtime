@@ -797,7 +797,13 @@ async def oidc_with_diagnosis(awaitable, api_base):
         diagnostic = await network_diagnostic(api_base)
         try:
             enriched = type(error)(f"{error or type(error).__name__} ({diagnostic})")
-        except TypeError:
+        except Exception:  # noqa: BLE001 - the constructor may reject a string argument in any way
+            # Some Vibe credential errors are not string-constructible:
+            # PlatformCredentialUnavailable is raised with a resolved-credential
+            # object and reads .reason inside __init__, so handing it a string
+            # raises AttributeError. Whatever the constructor rejects, the
+            # fallback must still surface the real cause: the original text and
+            # type name in the message, the original exception chained as __cause__.
             enriched = RuntimeError(f"{type(error).__name__}: {error} ({diagnostic})")
         raise enriched from error
 

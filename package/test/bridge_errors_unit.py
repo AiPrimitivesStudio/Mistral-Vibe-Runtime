@@ -171,6 +171,44 @@ def main():
         _asyncio.run(bridge.oidc_with_diagnosis(_oidc_ok(), "https://x.example")) == 42,
     )
 
+    # 11. The enrichment must survive exception types whose constructor is
+    #     NOT string-constructible. vibe's PlatformCredentialUnavailable is
+    #     raised with a resolved-credential object and reads .reason inside
+    #     __init__ (production crash: the budget probe raised "Platform
+    #     credential is reauthentication_required" and the renderer tried
+    #     type(error)("<string>"), crashed with AttributeError('str' object
+    #     has no attribute 'reason') and the session never received any
+    #     error - the real cause was silenced exactly when it mattered).
+    #     The fallback must surface the original error text plus the
+    #     diagnostic, with the original chained as __cause__.
+    class _ResolvedCredential:
+        reason = "reauthentication_required"
+
+    class _PlatformCredentialUnavailable(Exception):
+        def __init__(self, resolved):
+            super().__init__(f"Platform credential is {resolved.reason}")
+            self.reason = resolved.reason
+
+    async def _credential_boom():
+        raise _PlatformCredentialUnavailable(_ResolvedCredential())
+
+    try:
+        _asyncio.run(bridge.oidc_with_diagnosis(_credential_boom(), "not a url"))
+        check("non-string-constructible credential errors are enriched", False, "no error raised")
+    except AttributeError as error:
+        check("non-string-constructible credential errors are enriched", False, f"the renderer crashed: {error}")
+    except Exception as error:  # noqa: BLE001 - the assertion is on the surfaced error itself
+        message = str(error)
+        check("non-string-constructible credential errors are enriched", True)
+        check("enriched credential error keeps the real cause", "reauthentication_required" in message, message)
+        check("enriched credential error carries the diagnostic", "network check" in message, message)
+        check("enriched credential error names the original type", "_PlatformCredentialUnavailable" in message, message)
+        check(
+            "enriched credential error chains the original",
+            isinstance(error.__cause__, _PlatformCredentialUnavailable),
+            repr(error.__cause__),
+        )
+
     # 15. The no-credential message names the account credential store when
     #     VIBE_FILE_KEYRING_PATH is set, so a failed account self-identifies
     #     (multi-account: which store came up empty must be visible).
