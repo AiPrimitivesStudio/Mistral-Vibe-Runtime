@@ -5,11 +5,13 @@ import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { resolveConfig, type ResolvedConfig } from "./config.js"
 
-// The bridge speaks mistral-vibe 3.1.x internal Python interfaces only; the
+// The bridge speaks mistral-vibe 3.2.x internal Python interfaces only; the
 // bootstrap exists so users never have to install the right runtime by hand
 // and never have their own (possibly incompatible) tool touched.
-export const REQUIRED_VIBE_VERSION = "3.1.3"
-const COMPATIBLE_PREFIX = "3.1."
+export const REQUIRED_VIBE_VERSION = "3.2.2"
+// DERIVED from the pin (its major.minor line) - never hardcoded again: a stale
+// prefix here is exactly the bug the 3.1.3 -> 3.2.2 move once surfaced.
+const COMPATIBLE_PREFIX = `${REQUIRED_VIBE_VERSION.split(".").slice(0, 2).join(".")}.`
 export const MARKER = "opencode-runtime.json"
 const LOCK_MAX_AGE_MS = 15 * 60 * 1000
 const LOCK_WAIT_MS = 10 * 60 * 1000
@@ -113,7 +115,7 @@ export async function resolveRuntimePython(options: ResolveOptions): Promise<str
   if (!options.allowInstall || !options.install) {
     throw new Error(
       `No compatible Mistral Vibe runtime found${found ? `: ${found}` : ""}. ` +
-        `This integration needs mistral-vibe ${REQUIRED_VIBE_VERSION} (3.1.x). ` +
+        `This integration needs mistral-vibe ${REQUIRED_VIBE_VERSION} (${COMPATIBLE_PREFIX}x). ` +
         "Set the 'python' option to a compatible interpreter, or enable the 'autoInstall' option, in your opencode.json plugin options.",
     )
   }

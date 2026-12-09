@@ -495,6 +495,76 @@ def main():
                 str(error),
             )
 
+    # 21. The 3.2.2 platform-header resolution: the orchestration is pure over
+    # injected deps, so the contract runs offline. platform_headers(mistral_credentials_fn,
+    # resolve_snapshot_fn, config, api_base) returns None without a credential,
+    # the PlatformCredentialRequired as-is (the caller maps the reason), or the
+    # snapshot's headers. required_message never masks the real reason.
+    import asyncio
+    import types
+
+    class FakeSnapshot:
+        headers = {"Authorization": "Bearer live-token", "x-tenant": "t1"}
+
+    class FakeRequired:
+        reason = "reauthentication_required"
+
+    class FakeCredentials:
+        pass
+
+    fake_credentials = FakeCredentials()
+    seen_credentials = {}
+
+    def fake_mistral(config, factory):
+        return types.SimpleNamespace(credentials=fake_credentials)
+
+    def fake_mistral_none(config, factory):
+        return None
+
+    async def fake_resolve_ok(credentials, url):
+        seen_credentials["credentials"] = credentials
+        seen_credentials["url"] = url
+        return FakeSnapshot()
+
+    async def fake_resolve_required(credentials, url):
+        return FakeRequired()
+
+    snapshot = asyncio.run(bridge.platform_headers(fake_mistral, fake_resolve_ok, None, "https://api.mistral.ai"))
+    check(
+        "platform_headers returns the snapshot (the caller extracts headers)",
+        getattr(snapshot, "headers", None) == {"Authorization": "Bearer live-token", "x-tenant": "t1"},
+        snapshot,
+    )
+    check(
+        "platform_headers resolves through the account's own credentials",
+        seen_credentials.get("credentials") is fake_credentials,
+        seen_credentials,
+    )
+    check(
+        "platform_headers passes the api_base url to the resolution",
+        seen_credentials.get("url") == "https://api.mistral.ai",
+        seen_credentials,
+    )
+    required = asyncio.run(bridge.platform_headers(fake_mistral, fake_resolve_required, None, "https://api.mistral.ai"))
+    check(
+        "platform_headers returns a credential refusal as-is",
+        getattr(required, "reason", None) == "reauthentication_required",
+        required,
+    )
+    nothing = asyncio.run(bridge.platform_headers(fake_mistral_none, fake_resolve_ok, None, "https://api.mistral.ai"))
+    check("platform_headers returns None without a credential", nothing is None, nothing)
+    message = bridge.required_message(FakeRequired())
+    check(
+        "required_message names the real reason",
+        "reauthentication_required" in message,
+        message,
+    )
+    check(
+        "required_message carries the login command",
+        "/opencode-mistral-vibe:accounts login" in message,
+        message,
+    )
+
     if failures:
         print(f"FAILED: {len(failures)}")
         sys.exit(1)
