@@ -67,6 +67,18 @@ export const MAX_COOLDOWN_MS = 15 * 60 * 1000
 export const DEFAULT_COOLDOWN_MS = 60_000
 /** Rate limit for the refresh-on-missing-model trigger (busy failing sessions must not spam probes). */
 export const MISSING_MODEL_REFRESH_COOLDOWN_MS = 60_000
+/**
+ * The idle re-evaluation window: a request arriving this long after the previous
+ * one re-evaluates the binding (fresh budgets, re-rank). Every provider prompt
+ * cache is cold by then, so the swap costs nothing cache-wise.
+ */
+export const IDLE_REEVALUATE_MS = 3 * 60 * 60 * 1000
+/**
+ * The forced re-evaluation window: the binding is re-evaluated at least this
+ * often even under continuous use, so budget leadership can change hands at
+ * most daily.
+ */
+export const FORCED_REEVALUATE_MS = 24 * 60 * 60 * 1000
 
 // --- the in-process state store ---
 
@@ -256,7 +268,17 @@ export interface AutoRouterDeps {
 }
 
 export interface AutoRouter {
-  /** Select the account that serves `modelId`, per the selection policy. */
+  /**
+   * Select the account that serves `modelId`, per the sticky policy: the
+   * ranking above runs only at evaluation points - the cold start, an idle
+   * gap over IDLE_REEVALUATE_MS, the FORCED_REEVALUATE_MS window, or a bound
+   * account whose budget hit 0 (a live 402 records exactly that). Every other
+   * request serves the binding untouched: a 429 never swaps (the real error
+   * surfaces with its retry-after and the caller retries the same account -
+   * cache and budget maximization over speed) and a mid-session budget flip
+   * never swaps either. A model the binding does not offer falls back to the
+   * ranking for that one request without rebinding.
+   */
   select(modelId: string): Promise<Account>
   /**
    * Fetch the missing/stale budgets (allSettled; never rejects - failures are
@@ -340,17 +362,36 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
     }
   }
 
+  // The sticky binding: EVALUATION (the ranking above) runs only at the cold
+  // start, after the idle window, after the forced window, or when the bound
+  // account's budget hit 0 (a live 402 records exactly that). Every other
+  // request serves the binding untouched, maximizing prompt-cache warmth and
+  // budget drain-order; the background refresh keeps the store fresh for the
+  // status surfaces without ever swapping anything on its own.
+  let bound: Account | undefined
+  let lastEvaluateAt = 0
+  let lastRequestAt = 0
+
   return {
     async select(modelId: string): Promise<Account> {
-      const firstUse = accounts.every((account) => {
-        const state = autoState(account.id)
-        return state.budget === undefined && state.budgetError === undefined
-      })
-      // First use awaits the budgets (the ranking needs them); afterwards the
-      // refresh is non-blocking and the last good snapshot keeps ruling.
+      const nowMs = now()
+      const sticky = bound
+      const evaluate =
+        sticky === undefined ||
+        nowMs - lastRequestAt > IDLE_REEVALUATE_MS ||
+        nowMs - lastEvaluateAt > FORCED_REEVALUATE_MS ||
+        autoState(sticky.id).budget?.remaining === 0
       const refreshing = refreshBudgets()
-      if (firstUse) await refreshing
-      return selectWithCatalogRetry(modelId)
+      if (evaluate) {
+        await refreshing
+        bound = await selectWithCatalogRetry(modelId)
+        lastEvaluateAt = now()
+        lastRequestAt = nowMs
+        return bound
+      }
+      lastRequestAt = nowMs
+      if (!hasModel(sticky.id, modelId)) return selectWithCatalogRetry(modelId)
+      return sticky
     },
     refreshBudgets,
   }
