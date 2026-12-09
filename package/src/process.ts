@@ -7,7 +7,7 @@ import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { StringDecoder } from "node:string_decoder"
 import { APICallError } from "@ai-sdk/provider"
-import { noteRateLimit } from "./auto.js"
+import { noteBudgetExhausted, noteRateLimit } from "./auto.js"
 import { resolveConfig, type Account, type ResolvedConfig } from "./config.js"
 import { Event } from "./protocol.js"
 import { installRuntime, managedRuntime, probeVersion, resolveRuntimePython, runtimeBase } from "./runtime.js"
@@ -316,6 +316,12 @@ export async function run(request: object, emit: (event: Event) => void, signal:
               // retry-after-aware cooldown (auto.ts) so auto selection can
               // steer away - keyed exactly like the warm pool's accountKey.
               if (event.status === 429) noteRateLimit(account?.id ?? "default", event.headers)
+              // 402 observation: every completion on this bridge is plan-billed,
+              // so a 402 is that account's Vibe plan budget exhausted right now.
+              // Record it (auto.ts) so the next auto selection steers to a funded
+              // account immediately instead of re-hitting the same 402 on stale
+              // budget data; the real error still surfaces to the user unmasked.
+              else if (event.status === 402) noteBudgetExhausted(account?.id ?? "default")
               throw event.status === undefined
                 ? new Error(event.message)
                 : new APICallError({
