@@ -159,6 +159,33 @@ test("a 402 without an account records the default account's exhaustion", async 
   assert.equal(autoState("default").budget?.remaining, 0, "the keyless 402 lands on the default account")
 })
 
+test("a result event logs the completion's cache numbers with the serving account", async () => {
+  const { resetCacheObservation } = await import("../src/cache.ts")
+  resetCacheObservation()
+  const logged = []
+  const original = console.log
+  console.log = (...parts) => logged.push(parts.map(String).join(" "))
+  try {
+    const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
+    const { events, emit } = collect()
+    await run({ ...generate("stream"), model: "fake-model" }, emit, new AbortController().signal, accountA)
+    assert.equal(events.at(-1).type, "result")
+    assert.ok(
+      logged.some(
+        (line) =>
+          line.includes('account "mistral-vibe-a"') &&
+          line.includes('model "fake-model"') &&
+          line.includes("input 1") &&
+          line.includes("cached 0") &&
+          line.includes("output 2"),
+      ),
+      `the cache observation line must appear, got: ${logged.join(" | ")}`,
+    )
+  } finally {
+    console.log = original
+  }
+})
+
 test("run() resolves a budget request with the terminal budget event", async () => {
   const { events, emit } = collect()
   await run({ type: "budget" }, emit, new AbortController().signal)

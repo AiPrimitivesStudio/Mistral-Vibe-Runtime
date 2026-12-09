@@ -31,6 +31,9 @@ test("the barrel re-exports every module's public surface", () => {
     "selectAccount",
     "createAutoRouter",
     "BUDGET_TTL_MS",
+    // cache
+    "observeCacheHit",
+    "resetCacheObservation",
     // efforts
     "offered",
     "effective",

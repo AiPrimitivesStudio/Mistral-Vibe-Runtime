@@ -13,6 +13,7 @@
 
 export * from "./config.js"
 export * from "./auto.js"
+export * from "./cache.js"
 export * from "./efforts.js"
 export * from "./protocol.js"
 export * from "./accounts.js"
