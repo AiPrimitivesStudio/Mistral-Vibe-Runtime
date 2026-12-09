@@ -9,6 +9,7 @@ import {
   MAX_COOLDOWN_MS,
   MIN_COOLDOWN_MS,
   MISSING_MODEL_REFRESH_COOLDOWN_MS,
+  noteBudgetExhausted,
   noteRateLimit,
   RATE_LIMIT_WINDOW_MS,
   recordBudget,
@@ -268,6 +269,45 @@ test("noteRateLimit counts 429s in a rolling 10-minute window", () => {
   noteRateLimit("a", undefined, RATE_LIMIT_WINDOW_MS)
   assert.equal(autoState("a").rateLimitCount, 1, "the window restarts after 10 minutes")
   assert.equal(autoState("a").rateLimitWindowStart, RATE_LIMIT_WINDOW_MS)
+})
+
+// --- 402 budget exhaustion ---
+
+test("noteBudgetExhausted overwrites a stale snapshot with remaining 0 and clears the error", () => {
+  recordBudget("a", { remaining: 500 }, 100)
+  recordBudgetError("a", new Error("HTTP 403 Forbidden"), 200)
+  noteBudgetExhausted("a", 300)
+  const state = autoState("a")
+  assert.deepEqual(state.budget, { remaining: 0, fetchedAt: 300 })
+  assert.equal(state.budgetError, undefined, "a live 402 supersedes a stale fetch error")
+  assert.equal(state.cooldownUntil, 0, "exhaustion is not a rate-limit cooldown")
+})
+
+test("selectAccount ranks an exhausted account below a funded one but never refuses it", () => {
+  const chosen = selectAccount(
+    [input({ id: "exhausted", index: 0, budgetRemaining: 0 }), input({ id: "funded", index: 1, budgetRemaining: 5 })],
+    "m",
+    1000,
+  )
+  assert.equal(chosen.id, "funded", "the funded account wins")
+  const only = selectAccount([input({ id: "exhausted", index: 0, budgetRemaining: 0 })], "m", 1000)
+  assert.equal(only.id, "exhausted", "never-mask: with only exhausted candidates the real 402 still surfaces")
+})
+
+test("a live 402 steers the next auto selection to a funded account", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, 0)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
+  noteBudgetExhausted("mistral-vibe", 1000)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => 2000,
+  })
+  const chosen = await router.select("m")
+  assert.equal(chosen.id, "mistral-vibe-work", "the account that just 402'd sorts lowest immediately")
 })
 
 test("resetAutoState wipes budgets, errors, failures, cooldowns, windows and in-flight fetches", async () => {
