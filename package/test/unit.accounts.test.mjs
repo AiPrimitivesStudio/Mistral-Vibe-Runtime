@@ -412,3 +412,18 @@ test("launchDefault never spawns a vibe TUI binary (source guard: the argv is th
     "the `vibe --setup` TUI argv must never be spawned again - the headless driver replaces it",
   )
 })
+
+test("the accounts machinery never triggers the 3.2.2 cross-store logout (the invariant pin)", async () => {
+  // The 3.2.2 logout (vibe logout / sign_out) revokes tokens from EVERY
+  // leftover store mode - a multi-account plugin must never call it. A pin,
+  // not a fix: the sources carry no logout call today and must stay that way.
+  const sources = ["../src/accounts.ts", "../src/oidc_login.py", "../src/bridge.py"]
+  for (const source of sources) {
+    const text = await readFile(new URL(source, import.meta.url), "utf8")
+    assert.equal(
+      /(?:\blogout\b|sign[_-]?out)/i.test(text),
+      false,
+      `${source} must never mention a logout/sign-out call (the 3.2.2 cross-store revoke)`,
+    )
+  }
+})
