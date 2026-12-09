@@ -43,6 +43,12 @@ export const PluginConfig = z.strictObject({
     )
     .min(1)
     .optional(),
+  /**
+   * The inactivity watchdog: a bridge request whose worker emits nothing for
+   * this long is killed with a never-masked error; 0 disables.
+   * Default: 120_000.
+   */
+  requestInactivityMs: z.number().min(0).default(120_000),
 })
 
 /** A normalized Mistral Vibe account: one provider, one credential store. */

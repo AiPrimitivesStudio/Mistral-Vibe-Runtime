@@ -282,8 +282,25 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     let terminal = false
     let failure: Error | undefined
     const stop = () => child.kill("SIGKILL")
+    // INACTIVITY WATCHDOG: any stdout byte proves liveness; when nothing
+    // arrives for requestInactivityMs the child is killed and the close
+    // handler rejects the run with the real cause. 0 disables.
+    const inactivityMs = settings.config.requestInactivityMs
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined
+    const resetInactivity = () => {
+      if (inactivityMs <= 0) return
+      clearTimeout(inactivityTimer)
+      inactivityTimer = setTimeout(() => {
+        failure = new Error(
+          `Mistral Vibe bridge was inactive for ${inactivityMs} ms and was killed (no protocol event arrived; check network/credential health)`,
+        )
+        stop()
+      }, inactivityMs)
+    }
+    resetInactivity()
     const complete = new Promise<void>((resolve, reject) => {
       child.on("error", (error) => {
+        clearTimeout(inactivityTimer)
         // Keep the real cause (ENOENT, EACCES, the path) next to the hint.
         failure = new Error(
           `Cannot start the Mistral Vibe Python environment. Check the 'python' option in your opencode.json plugin options. (${
@@ -293,6 +310,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
       })
       child.stdin.on("error", () => {}) // Process exit/abort is reported by close.
       child.stdout.on("data", (data: Buffer) => {
+        resetInactivity()
         buffer += decoder.write(data)
         if (buffer.length > MAX_PROTOCOL_LINE_BYTES) {
           failure = new Error("Mistral Vibe returned an oversized protocol message")
@@ -367,6 +385,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
         }
       })
       child.once("close", (code) => {
+        clearTimeout(inactivityTimer)
         signal.removeEventListener("abort", stop)
         if (signal.aborted) return reject(signal.reason)
         if (failure) return reject(failure)

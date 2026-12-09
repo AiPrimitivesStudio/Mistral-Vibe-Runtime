@@ -272,6 +272,21 @@ test("run() aborts a hanging bridge with the signal reason", async () => {
   )
 })
 
+test("a bridge worker that goes silent is killed with the real inactivity error", { timeout: 10_000 }, async () => {
+  // The inactivity watchdog RED: the fake bridge emits one text event and
+  // then sleeps 600s. With requestInactivityMs: 60 the run must REJECT with
+  // a never-masked inactivity error instead of hanging forever (today the
+  // run() promise never settles, so this test hits its own timeout).
+  configure({ config: resolveConfig({ python: vibePython(), requestInactivityMs: 60 }) })
+  try {
+    await assert.rejects(run(generate("hang"), collect().emit, new AbortController().signal), (error) =>
+      /inactive/.test(error.message),
+    )
+  } finally {
+    baseline()
+  }
+})
+
 test("run() aborts mid-flight when the signal fires later", async () => {
   const abort = new AbortController()
   // Abort deterministically on the first streamed event instead of a timer:
