@@ -9,14 +9,21 @@ import { runBridge, vibePython, bridgePath } from "./helpers.mjs"
 // these tests run bridge.py the way the opencode server does.
 const bridgeEnv = () => JSON.parse(environment())
 
-test("resolve_api_key returns the OIDC credential marker, not a raw key", async () => {
-  // This is the regression test for the "Mistral Vibe is not logged in" failure:
-  // it happens when resolve_api_key returns nothing, i.e. the OIDC session is not
-  // reachable through the injected environment.
+test("the platform credential resolves through the injected environment", async () => {
+  // The regression test for the "Mistral Vibe is not logged in" failure: the
+  // credential session must be reachable through the injected environment.
+  // 3.2.2: the OIDC marker is gone (resolve_api_key answers None in OIDC
+  // mode), so the reachability contract is the keyring slot itself - the
+  // service/username pair the platform credential resolves through.
   const output = await new Promise((resolve, reject) => {
     const child = spawn(
       vibePython(),
-      ["-c", "from vibe.utils.api_keys import resolve_api_key; print(resolve_api_key('MISTRAL_API_KEY') or 'NONE')"],
+      [
+        "-c",
+        "import keyring; value = keyring.get_keyring().get_password(" +
+          "'ai.mistral.vibe.oidc', 'cli-oidc:v1:tokens'); " +
+          "print('CRED' if value else 'NONE')",
+      ],
       { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: bridgeEnv() },
     )
     let out = ""
@@ -27,10 +34,7 @@ test("resolve_api_key returns the OIDC credential marker, not a raw key", async 
       code === 0 ? resolve(out.trim()) : reject(new Error(`python exited ${code}: ${err.slice(0, 500)}`)),
     )
   })
-  assert.ok(
-    output.startsWith("vibe-cli-oidc"),
-    `resolve_api_key must resolve to the OIDC marker under the plugin environment, got: ${output}`,
-  )
+  assert.equal(output, "CRED", `the platform credential must resolve under the plugin environment, got: ${output}`)
 })
 
 test("bridge probe returns the remote authenticated catalog", async () => {

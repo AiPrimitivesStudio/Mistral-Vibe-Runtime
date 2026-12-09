@@ -123,11 +123,12 @@ test("resolvePython() honors the python option without discovery", async () => {
 })
 
 test("resolvePython() uses the plugin-managed runtime when it exists", async () => {
+  const { REQUIRED_VIBE_VERSION } = await import("../src/runtime.ts")
   const root = join(tmpdir(), `vibe-resolve-test-${process.pid}`)
-  const dir = join(root, "3.1.3")
+  const dir = join(root, REQUIRED_VIBE_VERSION)
   mkdirSync(join(dir, binDir), { recursive: true })
   writeFileSync(join(dir, binDir, exeName), "")
-  writeFileSync(join(dir, "opencode-runtime.json"), JSON.stringify({ version: "3.1.3" }))
+  writeFileSync(join(dir, "opencode-runtime.json"), JSON.stringify({ version: REQUIRED_VIBE_VERSION }))
   configure({ config: resolveConfig({}) })
   configureRuntime({ base: root })
   try {
@@ -170,7 +171,8 @@ test("resolvePython() resolves the discovered compatible runtime", async () => {
   const realSibling = join(realDir, process.platform === "win32" ? "python.exe" : "python")
   configure({ config: resolveConfig({ vibePath: launcher }) })
   configureRuntime({ base: join(dir, "runtime") })
-  _setProbedVersion(realSibling, "3.1.2")
+  const { REQUIRED_VIBE_VERSION: PINNED } = await import("../src/runtime.ts")
+  _setProbedVersion(realSibling, PINNED)
   try {
     assert.equal(await resolvePython(), realSibling, "a compatible discovery must be used as-is")
   } finally {
