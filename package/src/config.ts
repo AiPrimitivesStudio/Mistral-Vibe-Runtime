@@ -43,6 +43,8 @@ export const PluginConfig = z.strictObject({
     )
     .min(1)
     .optional(),
+  /** Show a toast when an account's Vibe credential dies with the reauthentication_required cause; default: true. */
+  credentialToast: z.boolean().default(true),
 })
 
 /** A normalized Mistral Vibe account: one provider, one credential store. */
