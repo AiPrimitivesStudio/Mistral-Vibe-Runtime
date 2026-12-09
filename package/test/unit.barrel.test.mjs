@@ -27,6 +27,7 @@ test("the barrel re-exports every module's public surface", () => {
     "recordBudget",
     "recordBudgetError",
     "noteRateLimit",
+    "noteBudgetExhausted",
     "selectAccount",
     "createAutoRouter",
     "BUDGET_TTL_MS",
