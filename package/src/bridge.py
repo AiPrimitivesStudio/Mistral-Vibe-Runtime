@@ -1,7 +1,7 @@
 """One model call through the installed Vibe runtime; never starts its tool loop.
 
 Stdio is a private NDJSON transport. Credentials are resolved by Vibe and never
-leave this process. This adapter targets mistral-vibe 3.1.x's Python interfaces.
+leave this process. This adapter targets mistral-vibe 3.2.x's Python interfaces.
 """
 
 import asyncio
@@ -441,11 +441,11 @@ def budget_event(payload):
 
 async def main():
     release = version("mistral-vibe")
-    if not release.startswith("3.1."):
+    if not release.startswith("3.2."):
         emit(
             {
                 "type": "error",
-                "message": "This integration requires mistral-vibe 3.1.x. Install it with uv tool install mistral-vibe==3.1.3.",
+                "message": f"This integration requires mistral-vibe 3.2.x (running {release}). Install it with uv tool install mistral-vibe==3.2.2.",
             }
         )
         return
@@ -457,8 +457,6 @@ async def main():
         load_dotenv_values,
     )
     from vibe.core.config.harness_files import init_harness_files_manager
-    from vibe.utils.api_keys import resolve_api_key
-    from vibe.utils.oidc_marker import is_oidc_marker
     from vibe.utils.http import with_user_agent
 
     if "--warm" in sys.argv:
@@ -542,7 +540,7 @@ async def main():
                 catalog = latest
                 source = "remote"
     else:
-        # 3.1.2+: resolve the credential once, pin it, and key the disk cache
+        # 3.2.2: resolve the credential provider once and key the disk cache
         # the way the CLI does (principal, principal@api_base off-default).
         from vibe.core.config._defaults import DEFAULT_MISTRAL_API_BASE
         from vibe.core.model_catalog import (
@@ -562,7 +560,10 @@ async def main():
         mistral = mistral_credentials(config, None)
         if mistral is not None:
             api_base = mistral.provider.api_base.rstrip("/")
-            credential = mistral.credentials.pinned()
+            # 3.2.2: the provider itself (the frozen .pinned() is gone); every
+            # downstream call (the catalog fetch, the account models list, the
+            # credential_request) takes the PlatformCredentialProvider.
+            credential = mistral.credentials
             principal = await oidc_with_diagnosis(bounded(resolve_principal(mistral), CREDENTIAL_TIMEOUT_S), api_base)
             disk_key = (
                 None
@@ -663,7 +664,11 @@ async def main():
                         "images": bool(model.supports_images),
                         "efforts": model.thinking_levels or [],
                         "hidden": shadowed and alias == legacy.alias,
-                        "authenticated": bool(resolve_api_key(config.get_provider_for_model(model).api_key_env_var)),
+                        # 3.2.2: the OIDC marker is gone (resolve_api_key
+                        # answers None in OIDC mode), so availability is the
+                        # resolved platform credential itself - every catalog
+                        # model rides it.
+                        "authenticated": credential is not None,
                         **({"price": price} if (price := match_model_price(alias, catalog, prices)) else {}),
                         **({"curated": False} if alias in merged_ids else {}),
                     }
@@ -695,18 +700,23 @@ async def main():
         )
         return
     provider = config.get_provider_for_model(model)
-    token = resolve_api_key(provider.api_key_env_var)
-    extra_headers = {}
-    if token and is_oidc_marker(token):
-        # OIDC mode: the marker is not a real key; swap in the live ID token
-        # plus tenant headers, like the Vibe host does in
-        # vibe/app_server/_provider_credentials.py.
-        from vibe.setup.auth._oidc_runtime import oidc_headers
+    # THE 3.2.2 CREDENTIAL FLOW: mistral_credentials builds the right provider
+    # per the active mechanism (OIDC or API key - the marker detection and the
+    # oidc_headers call are gone with 3.1.x); the resolution rides the
+    # runtime's cross-process refresh lock; a credential refusal surfaces its
+    # real reason (never masked).
+    from vibe.core.platform_auth import PlatformCredentialRequired
+    from vibe.core.platform_auth._mistral import mistral_credentials, resolve_snapshot
 
-        extra_headers = dict(
-            await oidc_with_diagnosis(bounded(oidc_headers(provider.api_base), CREDENTIAL_TIMEOUT_S), provider.api_base)
-        )
-        token = extract_oidc_token(extra_headers)
+    resolved = await platform_headers(mistral_credentials, resolve_snapshot, config, provider.api_base)
+    if resolved is None:
+        emit({"type": "error", "message": no_credential_message()})
+        return
+    if isinstance(resolved, PlatformCredentialRequired):
+        emit({"type": "error", "message": required_message(resolved)})
+        return
+    extra_headers = dict(resolved.headers)
+    token = extract_oidc_token(extra_headers)
     if not token:
         emit({"type": "error", "message": no_credential_message()})
         return
@@ -760,6 +770,34 @@ async def main():
         on_delta=delta,
     )
     emit({"type": "result", **result.model_dump(mode="json", by_alias=True)})
+
+
+async def platform_headers(mistral_credentials, resolve_snapshot, config, api_base):
+    """The live platform authorization headers for one request (the 3.2.2 flow).
+
+    The orchestration is pure over its injected deps so the contract runs
+    offline: mistral_credentials(config, None) builds the right provider per
+    the active mechanism (OIDC or API key) and None means no credential at
+    all; the resolution rides the runtime's cross-process refresh lock (the
+    3.2.2 fix); a PlatformCredentialRequired is returned AS-IS so the caller
+    surfaces its real reason (never masked); anything else raises through
+    oidc_with_diagnosis with the real cause enriched.
+    """
+    mistral = mistral_credentials(config, None)
+    if mistral is None:
+        return None
+    return await oidc_with_diagnosis(
+        bounded(resolve_snapshot(mistral.credentials, api_base), CREDENTIAL_TIMEOUT_S), api_base
+    )
+
+
+def required_message(required):
+    """The never-masked message for a platform credential refusal: the real reason."""
+    return (
+        f"Mistral authentication is required ({required.reason}). "
+        "Run /opencode-mistral-vibe:accounts login <account> in OpenCode to sign in to the Vibe plan, then retry; "
+        "reconnect the account in /connect afterwards."
+    )
 
 
 async def network_diagnostic(api_base):

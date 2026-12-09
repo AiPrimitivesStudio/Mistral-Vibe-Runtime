@@ -11,7 +11,14 @@ import { observeCacheHit } from "./cache.js"
 import { noteBudgetExhausted, noteRateLimit } from "./auto.js"
 import { resolveConfig, type Account, type ResolvedConfig } from "./config.js"
 import { Event } from "./protocol.js"
-import { installRuntime, managedRuntime, probeVersion, resolveRuntimePython, runtimeBase } from "./runtime.js"
+import {
+  installRuntime,
+  managedRuntime,
+  probeVersion,
+  REQUIRED_VIBE_VERSION,
+  resolveRuntimePython,
+  runtimeBase,
+} from "./runtime.js"
 
 export interface ProcessSettings {
   /** Plugin options resolved from opencode.json (setup(context.options)). */
@@ -71,7 +78,7 @@ export async function python() {
     if (line?.startsWith("#!/") && !line.includes(" ")) return line.slice(2)
   }
   throw new Error(
-    "Mistral Vibe's Python environment was not found. Install with uv tool install mistral-vibe==3.1.3, or set the 'python' option in your opencode.json plugin options.",
+    `Mistral Vibe's Python environment was not found. Install with uv tool install mistral-vibe==${REQUIRED_VIBE_VERSION}, or set the 'python' option in your opencode.json plugin options.`,
   )
 }
 

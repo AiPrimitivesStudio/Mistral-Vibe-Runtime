@@ -22,11 +22,12 @@ function makeManaged(dir) {
 
 const base = () => join(tmpdir(), `vibe-runtime-test-${process.pid}-${Date.now()}`)
 
-test("isCompatible accepts 3.1.x only", () => {
-  assert.equal(isCompatible("3.1.0"), true)
-  assert.equal(isCompatible("3.1.3"), true)
-  assert.equal(isCompatible("3.10.0"), false)
-  assert.equal(isCompatible("3.2.0"), false)
+test("isCompatible accepts 3.2.x only", () => {
+  assert.equal(isCompatible("3.2.0"), true)
+  assert.equal(isCompatible("3.2.2"), true)
+  assert.equal(isCompatible("3.2.10"), true)
+  assert.equal(isCompatible("3.20.0"), false)
+  assert.equal(isCompatible("3.1.3"), false)
   assert.equal(isCompatible("4.0.0"), false)
   assert.equal(isCompatible(undefined), false)
   assert.equal(isCompatible(""), false)
@@ -68,7 +69,7 @@ test("resolveRuntimePython: a discovered compatible runtime is used, nothing ins
   let installed = 0
   const python = await resolveRuntimePython({
     discover: () => Promise.resolve("/discovered/python"),
-    probe: () => Promise.resolve("3.1.2"),
+    probe: () => Promise.resolve("3.2.0"),
     install: () => {
       installed++
       return Promise.resolve()
@@ -84,7 +85,7 @@ test("resolveRuntimePython: an incompatible discovery installs and then resolves
   let installDir = ""
   const python = await resolveRuntimePython({
     discover: () => Promise.resolve("/users/own/python"),
-    probe: () => Promise.resolve("3.2.0"),
+    probe: () => Promise.resolve("3.3.0"),
     install: (dir) => {
       installDir = dir
       makeManaged(dir)
@@ -105,18 +106,18 @@ test("resolveRuntimePython: without install rights the error names the found ver
   await assert.rejects(
     resolveRuntimePython({
       discover: () => Promise.resolve("/users/own/python"),
-      probe: () => Promise.resolve("3.2.0"),
+      probe: () => Promise.resolve("3.3.0"),
       allowInstall: false,
       base: base(),
     }),
-    (error) => /3\.2\.0/.test(error.message) && /'python' option/.test(error.message),
+    (error) => /3\.3\.0/.test(error.message) && /'python' option/.test(error.message),
   )
 })
 
 test("resolveRuntimePython: no discovery, no install rights -> actionable error", async () => {
   await assert.rejects(
     resolveRuntimePython({ allowInstall: false, base: base() }),
-    (error) => /'python' option/.test(error.message) && /mistral-vibe 3\.1\.3/.test(error.message),
+    (error) => /'python' option/.test(error.message) && error.message.includes(`mistral-vibe ${REQUIRED_VIBE_VERSION}`),
   )
 })
 
@@ -124,7 +125,7 @@ test("resolveRuntimePython: an install failure propagates with its real cause", 
   await assert.rejects(
     resolveRuntimePython({
       discover: () => Promise.resolve("/users/own/python"),
-      probe: () => Promise.resolve("3.2.0"),
+      probe: () => Promise.resolve("3.3.0"),
       install: () => Promise.reject(new Error("uv venv failed: no space left on device")),
       allowInstall: true,
       base: base(),
@@ -242,12 +243,12 @@ function makeRuntime(dir, version) {
 
 test("resolveRuntimePython: auto-install proceeds alongside a same-major runtime", async () => {
   const root = base()
-  makeRuntime(join(root, "3.1.2"), "3.1.2") // an older patch line of the same major
+  makeRuntime(join(root, "3.1.2"), "3.1.2") // an older minor line of the same major
   let installDir = ""
   try {
     const python = await resolveRuntimePython({
       discover: () => Promise.resolve("/users/own/python"),
-      probe: () => Promise.resolve("3.2.0"),
+      probe: () => Promise.resolve("3.3.0"),
       install: (dir) => {
         installDir = dir
         makeManaged(dir)
@@ -271,7 +272,7 @@ test("resolveRuntimePython: an existing runtime from a different major refuses t
     await assert.rejects(
       resolveRuntimePython({
         discover: () => Promise.resolve("/users/own/python"),
-        probe: () => Promise.resolve("3.2.0"),
+        probe: () => Promise.resolve("3.3.0"),
         install: () => {
           installed++
           return Promise.resolve()
