@@ -20,9 +20,9 @@ test("the platform credential resolves through the injected environment", async 
       vibePython(),
       [
         "-c",
-        "import keyring; value = keyring.get_keyring().get_password("
-          + "'ai.mistral.vibe.oidc', 'cli-oidc:v1:tokens'); "
-          + "print('CRED' if value else 'NONE')",
+        "import keyring; value = keyring.get_keyring().get_password(" +
+          "'ai.mistral.vibe.oidc', 'cli-oidc:v1:tokens'); " +
+          "print('CRED' if value else 'NONE')",
       ],
       { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: bridgeEnv() },
     )
