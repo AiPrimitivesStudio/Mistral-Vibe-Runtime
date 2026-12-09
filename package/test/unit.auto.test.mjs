@@ -6,6 +6,8 @@ import {
   BUDGET_TTL_MS,
   createAutoRouter,
   DEFAULT_COOLDOWN_MS,
+  FORCED_REEVALUATE_MS,
+  IDLE_REEVALUATE_MS,
   MAX_COOLDOWN_MS,
   MIN_COOLDOWN_MS,
   MISSING_MODEL_REFRESH_COOLDOWN_MS,
@@ -374,11 +376,12 @@ test("the first select awaits the budget fetches and ranks with them", async () 
   assert.equal(chosen.id, "mistral-vibe-work", "the winner is only known once the awaited budgets land")
 })
 
-test("later selects never block on the budget refresh (lazy stale refresh)", async () => {
-  recordBudget("mistral-vibe", { remaining: 100 }, 0)
-  recordBudget("mistral-vibe-work", { remaining: 1 }, 0)
+test("later selects never block on the budget refresh (the sticky binding serves immediately)", async () => {
+  recordBudget("mistral-vibe", { remaining: 100 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 1 }, baseNow)
   const budgets = { "mistral-vibe": deferred(), "mistral-vibe-work": deferred() }
   const fetches = []
+  let nowMs = baseNow
   const router = createAutoRouter({
     accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
     hasModel: () => true,
@@ -386,20 +389,27 @@ test("later selects never block on the budget refresh (lazy stale refresh)", asy
       fetches.push(acct.id)
       return budgets[acct.id].promise
     },
-    now: () => BUDGET_TTL_MS + 1, // both budgets are stale now
+    now: () => nowMs,
   })
-  const pending = router.select("m")
-  const chosen = await pending
-  assert.equal(chosen.id, "mistral-vibe", "selection used the last good (stale) budgets without awaiting the refresh")
-  budgets["mistral-vibe"].resolve({ remaining: 50 })
+  const chosen = await router.select("m")
+  assert.equal(chosen.id, "mistral-vibe", "the first select ranks with the fresh budgets and binds")
+  // Both budgets are stale now, but the sticky path serves the binding
+  // without awaiting anything.
+  nowMs = baseNow + BUDGET_TTL_MS + 1
+  assert.equal((await router.select("m")).id, "mistral-vibe", "the sticky select never awaits the refresh")
+  assert.deepEqual(
+    fetches.slice().sort(),
+    ["mistral-vibe", "mistral-vibe-work"],
+    "the kicked-off background refresh fetched both stale accounts",
+  )
+  budgets["mistral-vibe"].resolve({ remaining: 5 })
   budgets["mistral-vibe-work"].resolve({ remaining: 999 })
   await flush()
-  assert.deepEqual(fetches, ["mistral-vibe", "mistral-vibe-work"], "the kicked-off refresh fetched both stale accounts")
-  assert.equal(autoState("mistral-vibe").budget?.remaining, 50, "the kicked-off refresh landed for the next selection")
-  assert.equal(autoState("mistral-vibe-work").budget?.remaining, 999)
-  const next = await router.select("m")
-  assert.equal(next.id, "mistral-vibe-work", "the refreshed budget wins for the next selection")
-  assert.equal(fetches.length, 2, "the refreshed budgets are fresh, no further fetch happens")
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe",
+    "even freshly refreshed budgets do not swap the binding inside the window",
+  )
 })
 
 test("concurrent selects dedupe the in-flight budget fetch per account", async () => {
@@ -479,20 +489,142 @@ test("when every account is cooling, the soonest cooldown still serves", async (
   assert.equal(chosen.id, "mistral-vibe", "the soonest cooldown serves; a recurring real 429 surfaces unmasked")
 })
 
-test("a cooldown expires lazily: after it passes the account competes again", async () => {
-  recordBudget("mistral-vibe", { remaining: 1000 }, 0)
-  recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
-  let now = 1000
+// --- the router: the sticky binding (idle/forced re-evaluation, 402-only swap) ---
+
+test("the binding survives mid-session budget flips (no per-request re-ranking)", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
     accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
     hasModel: () => true,
-    fetchBudget: () => Promise.resolve({ remaining: 1 }),
-    now: () => now,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
   })
-  noteRateLimit("mistral-vibe", undefined, 999)
-  assert.equal((await router.select("m")).id, "mistral-vibe-work")
-  now = 999 + DEFAULT_COOLDOWN_MS
-  assert.equal((await router.select("m")).id, "mistral-vibe", "cooldownUntil <= now is viable again")
+  assert.equal((await router.select("m")).id, "mistral-vibe", "the leader binds on the first select")
+  // A mid-session budget flip never swaps the binding - the alternation killer.
+  recordBudget("mistral-vibe-work", { remaining: 900 }, baseNow)
+  assert.equal((await router.select("m")).id, "mistral-vibe", "a budget flip never swaps the binding")
+  assert.equal((await router.select("m")).id, "mistral-vibe")
+})
+
+test("an idle gap over 3 hours re-evaluates with fresh budgets and rebinds", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, 0)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
+  let nowMs = 1_000
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: (acct) => Promise.resolve(acct.id === "mistral-vibe-work" ? { remaining: 900 } : { remaining: 5 }),
+    now: () => nowMs,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe", "binds the leader")
+  nowMs += IDLE_REEVALUATE_MS + 1
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe-work",
+    "the idle wake-up re-evaluates and rebinds to the fresh leader",
+  )
+})
+
+test("the forced 24h re-evaluation rebinds even under continuous use", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, 0)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
+  let nowMs = 1_000
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: (acct) => Promise.resolve(acct.id === "mistral-vibe-work" ? { remaining: 900 } : { remaining: 5 }),
+    now: () => nowMs,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe")
+  // Continuous use: every request well inside the idle window, the binding holds.
+  nowMs += 60_000
+  assert.equal((await router.select("m")).id, "mistral-vibe", "still bound under continuous use")
+  // Past the forced window the next request re-evaluates and rebinds.
+  nowMs += FORCED_REEVALUATE_MS + 1
+  assert.equal((await router.select("m")).id, "mistral-vibe-work", "the forced window rebinds to the fresh leader")
+})
+
+test("a live 402 swaps the binding to the funded account", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe")
+  noteBudgetExhausted("mistral-vibe", baseNow)
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe-work",
+    "a 402-recorded zero budget re-evaluates and swaps to the funded account",
+  )
+})
+
+test("a 429 never swaps the binding (cache and budget maximization over speed)", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe")
+  noteRateLimit("mistral-vibe", { "retry-after-ms": "600000" }, baseNow)
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe",
+    "the cooldown does not swap: the real 429 surfaces and OpenCode retries on the same account",
+  )
+})
+
+test("a model the binding does not offer falls back for that request without rebinding", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: (id, model) => model !== "x" || id === "mistral-vibe-work",
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe", "binds the leader")
+  assert.equal((await router.select("x")).id, "mistral-vibe-work", "the missing model falls back to the ranking")
+  assert.equal((await router.select("m")).id, "mistral-vibe", "the binding is untouched by the fallback")
+})
+
+test("with every account exhausted the binding still serves (never-mask)", async () => {
+  recordBudget("mistral-vibe", { remaining: 0 }, baseNow)
+  recordBudget("mistral-vibe-work", { remaining: 0 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe", "all-exhausted still serves, ranked main-first")
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe",
+    "the binding keeps serving - a real 402 surfaces unmasked",
+  )
+})
+
+test("IDLE_REEVALUATE_MS is 3 hours and FORCED_REEVALUATE_MS is 24 hours", () => {
+  assert.equal(IDLE_REEVALUATE_MS, 3 * 60 * 60 * 1000)
+  assert.equal(FORCED_REEVALUATE_MS, 24 * 60 * 60 * 1000)
 })
 
 // --- the router: refresh-on-missing-model ---
