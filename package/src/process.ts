@@ -7,6 +7,7 @@ import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { StringDecoder } from "node:string_decoder"
 import { APICallError } from "@ai-sdk/provider"
+import { observeCacheHit } from "./cache.js"
 import { noteBudgetExhausted, noteRateLimit } from "./auto.js"
 import { resolveConfig, type Account, type ResolvedConfig } from "./config.js"
 import { Event } from "./protocol.js"
@@ -333,6 +334,18 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                     isRetryable: true,
                   })
             }
+            if (event.type === "result")
+              // Cache observation (pure logging): every completion's prompt-cache
+              // numbers land in the server log - reset detection included - so
+              // cache resets are identifiable from the logs. Never a selection
+              // input, never a behavior change.
+              observeCacheHit(
+                account?.id ?? "default",
+                String((request as { model?: unknown }).model ?? "unknown"),
+                event.usage.input_tokens,
+                event.usage.cached_input_tokens,
+                event.usage.output_tokens,
+              )
             terminal = event.type === "catalog" || event.type === "result" || event.type === "budget"
             emit(event)
           } catch (error) {
