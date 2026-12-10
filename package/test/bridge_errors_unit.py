@@ -584,7 +584,7 @@ def main():
                 'API error occurred: Status 502 Content-Type "text/html; charset=UTF-8". Body: '
                 "<!DOCTYPE html><html><head><title>mistral.ai | 502: Bad gateway</title></head>"
                 "<body>Bad gateway <span>Error code 502</span> "
-                "Cloudflare Ray ID: <strong>a6787f32c9fa28c1</strong></body></html>"
+                "Cloudflare Ray ID: <strong>0123456789abcdef</strong></body></html>"
             )
 
     result = bridge.bridge_error_message(_HtmlBodyError())
@@ -596,7 +596,7 @@ def main():
     )
     check("the real cause stays (page title)", "mistral.ai | 502: Bad gateway" in result["message"], result)
     check("the sdk status line stays", "Status 502" in result["message"], result)
-    check("the cloudflare ray id stays", "a6787f32c9fa28c1" in result["message"], result)
+    check("the cloudflare ray id stays", "0123456789abcdef" in result["message"], result)
     check("the exception class name stays", "_HtmlBodyError" in result["message"], result)
     check("html compaction states the elision", "HTML body elided" in result["message"], result)
     check(
