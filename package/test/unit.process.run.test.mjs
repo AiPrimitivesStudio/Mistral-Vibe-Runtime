@@ -289,15 +289,43 @@ test("run() aborts mid-flight when the signal fires later", async () => {
 // on its own (no data, no close, no abort) - OpenCode's session spinner hangs
 // forever. The bound is reset by EVERY protocol event, so a healthy stream
 // (even a slow one) is never touched; total silence kills the worker and
-// rejects with the real cause so a retry starts fresh.
-test("run() kills a silent bridge on the request idle bound and rejects with the real cause", async () => {
+// rejects with the real cause so a retry starts fresh. Zero events means
+// nothing streamed, so the rejection is a retryable APICallError 408 and
+// OpenCode's own AI-SDK retry re-issues the request on a fresh worker; any
+// emitted event means a partial stream, kept a plain non-retryable Error
+// (a retry would duplicate the already-streamed content).
+test("run() rejects a fully silent bridge with a retryable APICallError 408", async () => {
+  const { _setRequestIdleTimeoutMs } = await import("../src/process.ts")
+  _setRequestIdleTimeoutMs(150)
+  try {
+    const events = []
+    await assert.rejects(
+      run(generate("hang-silent"), (event) => events.push(event), new AbortController().signal),
+      (error) =>
+        APICallError.isInstance(error) &&
+        error.statusCode === 408 &&
+        error.isRetryable === true &&
+        /produced no protocol event for 0\.15s/.test(error.message) &&
+        error.message.includes("opencode-mistral-vibe-errors.log"),
+    )
+    assert.equal(events.length, 0, "the fully silent bridge emitted nothing before the idle bound fired")
+  } finally {
+    _setRequestIdleTimeoutMs(undefined)
+  }
+})
+
+test("run() keeps a partial-stream idle failure a plain non-retryable Error (the zero-events guard)", async () => {
   const { _setRequestIdleTimeoutMs } = await import("../src/process.ts")
   _setRequestIdleTimeoutMs(150)
   try {
     const events = []
     await assert.rejects(
       run(generate("hang"), (event) => events.push(event), new AbortController().signal),
-      (error) => /produced no protocol event for 0\.15s/.test(error.message),
+      (error) =>
+        /produced no protocol event for 0\.15s/.test(error.message) &&
+        error.message.includes("opencode-mistral-vibe-errors.log") &&
+        !APICallError.isInstance(error) &&
+        error.isRetryable === undefined,
     )
     assert.ok(events.length >= 1, "the bridge's first (working...) event arrived before the silence")
   } finally {
