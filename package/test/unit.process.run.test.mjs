@@ -345,6 +345,20 @@ test("run() keeps a slow but live stream alive: the idle bound resets on every e
   }
 })
 
+test("the default request idle bound is 300s (TTFT + credential-resolution headroom)", () => {
+  // Source-level pin (the established pattern, like the reuse-flow pin below
+  // and unit.config.test.mjs's no-env pin): the bridge emits nothing between
+  // request receipt and the first streamed chunk, so the TS idle bound also
+  // covers TTFT and must leave slow-but-healthy first tokens room. Mid-stream
+  // silence is bounded by the runtime itself (STREAM_IDLE_TIMEOUT_S in
+  // bridge.py), not here.
+  const source = _readFileSync(fileURLToPath(new URL("../src/process.ts", import.meta.url)), "utf8")
+  assert.ok(
+    source.includes("const REQUEST_IDLE_TIMEOUT_MS = 300_000"),
+    "the request idle bound must default to 300_000 (300s) for TTFT headroom",
+  )
+})
+
 test("run() rejects when the Python executable cannot start", async () => {
   configure({ config: resolveConfig({ python: "Z:\\definitely\\not\\an\\executable.exe" }) })
   try {

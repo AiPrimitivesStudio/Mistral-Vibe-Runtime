@@ -92,7 +92,7 @@ const WARM_IDLE_MS = 10 * 60 * 1000
 // healthy stream, however slow, is never touched - and total silence for this
 // long kills the worker and rejects with the real cause, so a retry starts
 // fresh instead of waiting on a wedge.
-const REQUEST_IDLE_TIMEOUT_MS = 120_000
+const REQUEST_IDLE_TIMEOUT_MS = 300_000
 let requestIdleTimeoutMs = REQUEST_IDLE_TIMEOUT_MS
 
 /** Test seam: substitute the idle bound (undefined restores the default). */
