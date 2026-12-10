@@ -285,6 +285,38 @@ test("run() aborts mid-flight when the signal fires later", async () => {
   assert.equal(events.length, 1, "the abort must fire after the first event, mid-flight")
 })
 
+// The request idle bound: a live-but-silent bridge worker settles no promise
+// on its own (no data, no close, no abort) - OpenCode's session spinner hangs
+// forever. The bound is reset by EVERY protocol event, so a healthy stream
+// (even a slow one) is never touched; total silence kills the worker and
+// rejects with the real cause so a retry starts fresh.
+test("run() kills a silent bridge on the request idle bound and rejects with the real cause", async () => {
+  const { _setRequestIdleTimeoutMs } = await import("../src/process.ts")
+  _setRequestIdleTimeoutMs(150)
+  try {
+    const events = []
+    await assert.rejects(
+      run(generate("hang"), (event) => events.push(event), new AbortController().signal),
+      (error) => /produced no protocol event for 0\.15s/.test(error.message),
+    )
+    assert.ok(events.length >= 1, "the bridge's first (working...) event arrived before the silence")
+  } finally {
+    _setRequestIdleTimeoutMs(undefined)
+  }
+})
+
+test("run() keeps a slow but live stream alive: the idle bound resets on every event", async () => {
+  const { _setRequestIdleTimeoutMs } = await import("../src/process.ts")
+  _setRequestIdleTimeoutMs(150)
+  try {
+    const events = []
+    await run(generate("slow-stream"), (event) => events.push(event), new AbortController().signal)
+    assert.ok(events.length >= 3, "every streamed event arrived despite the gaps under the idle bound")
+  } finally {
+    _setRequestIdleTimeoutMs(undefined)
+  }
+})
+
 test("run() rejects when the Python executable cannot start", async () => {
   configure({ config: resolveConfig({ python: "Z:\\definitely\\not\\an\\executable.exe" }) })
   try {
