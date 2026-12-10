@@ -242,6 +242,11 @@ elif scenario == "hang":
     import time
 
     time.sleep(600)
+elif scenario == "hang-silent":
+    # Fully silent wedge: sends NOTHING and sleeps - the zero-events idle
+    # case (the retryable-408 path); "hang" streams one event first and
+    # stays the partial-stream no-retry guard.
+    time.sleep(600)
 elif scenario == "slow-stream":
     # A live stream with gaps under the request idle bound: every event
     # resets the bound, so the run must complete.
