@@ -303,6 +303,9 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     const decoder = new StringDecoder("utf8")
     let terminal = false
     let failure: Error | undefined
+    // Events the consumer actually received: 0 means nothing streamed (a
+    // retry cannot duplicate content), >= 1 means a partial stream.
+    let emitted = 0
     const stop = () => child.kill("SIGKILL")
     // The idle bound: armed once the request is written, reset by every
     // stdout chunk, and the ONLY backstop for a live-but-silent worker.
@@ -310,11 +313,26 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     const armIdle = () => {
       clearTimeout(idle)
       idle = setTimeout(() => {
-        failure = new Error(
+        const message =
           `Mistral Vibe produced no protocol event for ${requestIdleTimeoutMs / 1000}s - ` +
-            "the bridge worker was killed so a retry starts fresh; if this keeps happening, " +
-            "check the plugin's diagnostics log at ~/.vibe/opencode-mistral-vibe-errors.log",
-        )
+          "the bridge worker was killed so a retry starts fresh; if this keeps happening, " +
+          "check the plugin's diagnostics log at ~/.vibe/opencode-mistral-vibe-errors.log"
+        // Zero events = nothing streamed, so a retry cannot duplicate content
+        // and the retryable 408 lets OpenCode's own AI-SDK retry re-issue the
+        // request on a fresh worker; any emitted event = partial stream,
+        // where a retry would duplicate streamed content, so the plain Error
+        // surfaces immediately with no retry.
+        failure =
+          emitted === 0
+            ? new APICallError({
+                message,
+                url: "https://api.mistral.ai",
+                requestBodyValues: undefined,
+                statusCode: 408,
+                responseHeaders: {},
+                isRetryable: true,
+              })
+            : new Error(message)
         stop()
       }, requestIdleTimeoutMs)
       idle.unref?.()
@@ -385,6 +403,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                 event.usage.output_tokens,
               )
             terminal = event.type === "catalog" || event.type === "result" || event.type === "budget"
+            emitted += 1
             emit(event)
           } catch (error) {
             // Schema errors may include response values; do not expose them.
