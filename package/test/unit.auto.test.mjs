@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { test, beforeEach } from "node:test"
+import { readFileSync, readdirSync } from "node:fs"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   _setBudgetFetcher,
   autoState,
@@ -28,11 +31,10 @@ import {
 
 beforeEach(() => resetAutoState())
 
-const account = (id, main = false) => ({ id, main })
+const account = (id) => ({ id })
 
 const input = (over = {}) => ({
   id: "mistral-vibe",
-  main: false,
   index: 0,
   hasModel: true,
   budgetRemaining: undefined,
@@ -116,11 +118,46 @@ test("selectAccount breaks budget ties by recent 429 count (fewer wins)", () => 
   assert.equal(chosen.id, "b")
 })
 
-test("selectAccount breaks full ties main first, then by config order", () => {
-  const mainWins = selectAccount([input({ id: "a", index: 0 }), input({ id: "b", index: 1, main: true })], "m", 1000)
-  assert.equal(mainWins.id, "b")
-  const orderWins = selectAccount([input({ id: "a", index: 0 }), input({ id: "b", index: 1 })], "m", 1000)
-  assert.equal(orderWins.id, "a")
+test("selectAccount breaks full ties by CONFIG ORDER, in the budget path and the cooldown path", () => {
+  // The budget path: all candidates viable, equal budgetRemaining and equal rateLimitCount.
+  const budgetTie = selectAccount([input({ id: "b", index: 1 }), input({ id: "a", index: 0 })], "m", 1000)
+  assert.equal(budgetTie.id, "a", "the account EARLIER in the configured accounts array wins the full tie")
+  // The tie-break is the configured index, not the array position.
+  const arrayOrder = selectAccount([input({ id: "a", index: 0 }), input({ id: "b", index: 1 })], "m", 1000)
+  assert.equal(arrayOrder.id, "a")
+  // The cooldown path: every candidate cooling, equal cooldownUntil (and equal budget/count).
+  const cooling = (over) => input({ cooldownUntil: 2000, ...over })
+  const cooldownTie = selectAccount([cooling({ id: "b", index: 1 }), cooling({ id: "a", index: 0 })], "m", 1000)
+  assert.equal(cooldownTie.id, "a", "config order is also the cooldown comparator's final tie-break")
+  const cooldownArrayOrder = selectAccount([cooling({ id: "a", index: 0 }), cooling({ id: "b", index: 1 })], "m", 1000)
+  assert.equal(cooldownArrayOrder.id, "a")
+})
+
+test("byBudget: higher remaining budget wins, then lower rateLimitCount, then config order", () => {
+  const budget = selectAccount(
+    [input({ id: "a", index: 0, budgetRemaining: 5 }), input({ id: "b", index: 1, budgetRemaining: 100 })],
+    "m",
+    1000,
+  )
+  assert.equal(budget.id, "b", "the higher remaining budget wins")
+  const count = selectAccount(
+    [
+      input({ id: "a", index: 0, budgetRemaining: 100, rateLimitCount: 3 }),
+      input({ id: "b", index: 1, budgetRemaining: 100, rateLimitCount: 1 }),
+    ],
+    "m",
+    1000,
+  )
+  assert.equal(count.id, "b", "the lower recent-429 count wins the budget tie")
+  const order = selectAccount(
+    [
+      input({ id: "b", index: 1, budgetRemaining: 100, rateLimitCount: 1 }),
+      input({ id: "a", index: 0, budgetRemaining: 100, rateLimitCount: 1 }),
+    ],
+    "m",
+    1000,
+  )
+  assert.equal(order.id, "a", "the remaining full tie falls through to config order")
 })
 
 test("selectAccount falls back to the soonest cooldown when every candidate is cooling", () => {
@@ -135,12 +172,16 @@ test("selectAccount falls back to the soonest cooldown when every candidate is c
   assert.equal(chosen.id, "b", "never refuse: the soonest cooldown serves")
 })
 
-test("the cooldown fallback keeps the main-first and index tie-breaks", () => {
+test("the cooldown fallback ranks by the earlier cooldownUntil, then config order", () => {
   const same = (over) => input({ cooldownUntil: 2000, ...over })
-  const mainWins = selectAccount([same({ id: "a", index: 0 }), same({ id: "b", index: 1, main: true })], "m", 1000)
-  assert.equal(mainWins.id, "b")
-  const orderWins = selectAccount([same({ id: "a", index: 0 }), same({ id: "b", index: 1 })], "m", 1000)
-  assert.equal(orderWins.id, "a")
+  const soonerWins = selectAccount(
+    [input({ id: "a", index: 0, cooldownUntil: 5000 }), input({ id: "b", index: 1, cooldownUntil: 2000 })],
+    "m",
+    1000,
+  )
+  assert.equal(soonerWins.id, "b", "the earlier cooldownUntil wins inside the all-cooling fallback")
+  const tie = selectAccount([same({ id: "b", index: 1 }), same({ id: "a", index: 0 })], "m", 1000)
+  assert.equal(tie.id, "a", "equal cooldowns fall through to config order")
 })
 
 test("viable means cooldownUntil <= now (lazy expiry, no timers)", () => {
@@ -179,6 +220,35 @@ test("selectAccount throws the no-model error naming the model, the auto route a
       error.message ===
       'No configured Mistral Vibe account offers model "kimi-k2" for the auto route (mistral-vibe/auto/kimi-k2). Configured accounts: mistral-vibe, mistral-vibe-work.',
   )
+})
+
+test("auto.ts carries no main identifier outside comments (source guard: no ranking consults a main flag)", () => {
+  const autoSource = readFileSync(fileURLToPath(new URL("../src/auto.ts", import.meta.url)), "utf8")
+  // Strip block and line comments (auto.ts carries no "://" string, so a
+  // whitespace-anchored line-comment strip is exact here): the guard is about
+  // identifiers, not prose.
+  const stripped = autoSource.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|\s)\/\/[^\n]*/g, "$1")
+  // Scanner sanity: the stripper must keep the live code, so this pin cannot rot into a silent no-op.
+  assert.match(stripped, /selectAccount/)
+  assert.match(stripped, /cooldownUntil/)
+  assert.doesNotMatch(
+    stripped,
+    /\bmain\b/,
+    "SelectInput has no main field and no comparator consults one: the ranking is budget, then recent 429s, then config order (accounts-own-stores R5)",
+  )
+})
+
+test("no runtime src file carries a mainFirst comparator (source guard: config order is the tie-break)", () => {
+  const srcDir = fileURLToPath(new URL("../src/", import.meta.url))
+  for (const name of readdirSync(srcDir)) {
+    if (!name.endsWith(".ts")) continue
+    const source = readFileSync(join(srcDir, name), "utf8")
+    assert.doesNotMatch(
+      source,
+      /\bmainFirst\b/,
+      `${name} must not carry a mainFirst comparator - remaining budget, recent 429s and config order are the only ranking signals`,
+    )
+  }
 })
 
 // --- the per-account state store ---
@@ -301,7 +371,7 @@ test("a live 402 steers the next auto selection to a funded account", async () =
   recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
   noteBudgetExhausted("mistral-vibe", 1000)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -356,7 +426,7 @@ test("the first select awaits the budget fetches and ranks with them", async () 
   const b = deferred()
   const fetches = []
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: (acct) => {
       fetches.push(acct.id)
@@ -383,7 +453,7 @@ test("later selects never block on the budget refresh (the sticky binding serves
   const fetches = []
   let nowMs = baseNow
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: (acct) => {
       fetches.push(acct.id)
@@ -436,7 +506,7 @@ test("concurrent selects dedupe the in-flight budget fetch per account", async (
 test("a failed budget fetch is logged with its real cause and selection continues", async () => {
   await withWarnings(async (warnings) => {
     const router = createAutoRouter({
-      accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+      accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
       hasModel: () => true,
       fetchBudget: (acct) =>
         acct.id === "mistral-vibe"
@@ -462,7 +532,7 @@ test("an account in a 429 cooldown is skipped while another is viable", async ()
   recordBudget("mistral-vibe", { remaining: 1000 }, 0)
   recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -478,7 +548,7 @@ test("when every account is cooling, the soonest cooldown still serves", async (
   recordBudget("mistral-vibe", { remaining: 1000 }, 0)
   recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => Promise.resolve({ remaining: 1 }),
     now: () => 1000,
@@ -495,7 +565,7 @@ test("the binding survives mid-session budget flips (no per-request re-ranking)"
   recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
   recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -514,7 +584,7 @@ test("an idle gap over 3 hours re-evaluates with fresh budgets and rebinds", asy
   recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
   let nowMs = 1_000
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: (acct) => Promise.resolve(acct.id === "mistral-vibe-work" ? { remaining: 900 } : { remaining: 5 }),
     now: () => nowMs,
@@ -533,7 +603,7 @@ test("the forced 24h re-evaluation rebinds even under continuous use", async () 
   recordBudget("mistral-vibe-work", { remaining: 10 }, 0)
   let nowMs = 1_000
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: (acct) => Promise.resolve(acct.id === "mistral-vibe-work" ? { remaining: 900 } : { remaining: 5 }),
     now: () => nowMs,
@@ -551,7 +621,7 @@ test("a live 402 swaps the binding to the funded account", async () => {
   recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
   recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -571,7 +641,7 @@ test("a 429 never swaps the binding (cache and budget maximization over speed)",
   recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
   recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -591,7 +661,7 @@ test("a model the binding does not offer falls back for that request without reb
   recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
   recordBudget("mistral-vibe-work", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: (id, model) => model !== "x" || id === "mistral-vibe-work",
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
@@ -607,14 +677,14 @@ test("with every account exhausted the binding still serves (never-mask)", async
   recordBudget("mistral-vibe", { remaining: 0 }, baseNow)
   recordBudget("mistral-vibe-work", { remaining: 0 }, baseNow)
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => true,
     fetchBudget: () => {
       throw new Error("must not fetch: both budgets are fresh")
     },
     now: () => baseNow,
   })
-  assert.equal((await router.select("m")).id, "mistral-vibe", "all-exhausted still serves, ranked main-first")
+  assert.equal((await router.select("m")).id, "mistral-vibe", "all-exhausted still serves, ranked by config order")
   assert.equal(
     (await router.select("m")).id,
     "mistral-vibe",
@@ -633,7 +703,7 @@ test("the missing-model retry refreshes catalogs once and re-selects with the fr
   let refreshed = 0
   let modelExists = false
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => modelExists,
     fetchBudget: () => Promise.resolve({ remaining: 5 }),
     refreshCatalogs: async () => {
@@ -643,14 +713,18 @@ test("the missing-model retry refreshes catalogs once and re-selects with the fr
     now: () => baseNow,
   })
   const chosen = await router.select("kimi-k2")
-  assert.equal(chosen.id, "mistral-vibe", "main first once the refreshed catalog offers the model")
+  assert.equal(
+    chosen.id,
+    "mistral-vibe",
+    "the first configured account serves once the refreshed catalog offers the model",
+  )
   assert.equal(refreshed, 1, "exactly one refresh, one retry")
 })
 
 test("the missing-model retry surfaces the original unmasked error when the model exists nowhere", async () => {
   let refreshed = 0
   const router = createAutoRouter({
-    accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+    accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
     hasModel: () => false,
     fetchBudget: () => Promise.resolve({ remaining: 5 }),
     refreshCatalogs: async () => {
@@ -709,12 +783,12 @@ test("_setBudgetFetcher substitutes the module budget fetcher; undefined restore
   })
   try {
     const router = createAutoRouter({
-      accounts: [account("mistral-vibe", true), account("mistral-vibe-work")],
+      accounts: [account("mistral-vibe"), account("mistral-vibe-work")],
       hasModel: () => true,
       now: () => 1000,
     })
     const chosen = await router.select("m")
-    assert.equal(chosen.id, "mistral-vibe", "equal budgets tie-break main first")
+    assert.equal(chosen.id, "mistral-vibe", "equal budgets tie-break by config order")
     assert.equal(autoState("mistral-vibe").budget?.remaining, 7)
     assert.deepEqual(fetches.slice().sort(), ["mistral-vibe", "mistral-vibe-work"])
   } finally {
@@ -722,7 +796,7 @@ test("_setBudgetFetcher substitutes the module budget fetcher; undefined restore
   }
   recordBudget("mistral-vibe", { remaining: 1 }, 1000)
   const stale = createAutoRouter({
-    accounts: [account("mistral-vibe", true)],
+    accounts: [account("mistral-vibe")],
     hasModel: () => true,
     now: () => 1000 + BUDGET_TTL_MS,
   })

@@ -2,12 +2,42 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { AUTO_NAMESPACE, namespacedModelId, parseModelRef, resolveConfig } from "../src/config.ts"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import {
+  AUTO_NAMESPACE,
+  namespacedModelId,
+  parseModelRef,
+  resolveConfig,
+  validateNewAccountName,
+} from "../src/config.ts"
 
 // The ONLY configuration surface is opencode.json plugin options
 // ("plugins": [{ "package": ..., "options": {...} }]) resolved from
 // context.options. Env vars are not supported: no overrides, no aliases,
 // no compat shims (plan-config-and-notifications.md).
+
+// Verbatim error texts from the all-named design (sections 1-2), asserted
+// byte-exact so a wording drift fails loudly. One rendering choice the
+// design leaves open: the ${namespaces} list is the account namespaces,
+// comma-joined plain (the empty-list rendering is pinned by the design).
+const REJECT_MAIN = `The "main" flag is removed: every account is a named account with its own credential store (~/.vibe/file_keyring.<slug>.json) and its own model namespace (<slug>/<model>). Remove "main": true from the entry and keep its name. The plugin never reads or writes the original ~/.vibe/file_keyring.json - that file stays the vibe CLI's own store.`
+
+const UNNAMED_ENTRY = `Every account entry needs a name - the unnamed main entry disappeared with the main concept. Name the account; the name derives its store file_keyring.<slug>.json and its <slug>/<model> namespace.`
+
+const reservedNameError = (name) =>
+  `The account name "${name}" is reserved and rejected: the main concept is gone and every account is a named account with its own store. Choose a different name.`
+
+const unprefixedRefError = (model, namespaces) =>
+  `Model reference "${model}" has no account namespace: the main account is gone and every account is named, so a reference must be <slug>/<model> (configured namespaces: ${namespaces}) or auto/<model> through the mistral-vibe-auto route when 2+ accounts are configured. Update the reference where it is written (the opencode.json model field, per-agent models, compaction model).`
+
+const unknownNamespaceError = (model, head, namespaces) =>
+  `Model reference "${model}" names the unknown account namespace "${head}": configured namespaces are ${namespaces} (plus auto when 2+ accounts are configured). Update the reference where it is written.`
+
+const autoWithoutRouteError = (model, accounts) =>
+  `Model reference "${model}" uses the auto namespace, but the auto route needs 2+ configured accounts (currently ${accounts.length}). Add another account or use a <slug>/<model> reference.`
+
+const NONE_RENDERING = "none - add an account first with /opencode-mistral-vibe:accounts add <name>"
 
 test("resolveConfig() applies the documented defaults", () => {
   const config = resolveConfig({})
@@ -72,98 +102,104 @@ test("config.ts never reads the environment - options and defaults are the only 
   assert.equal(/process\.env/.test(source), false)
 })
 
-// --- accounts schema (multi-account, plan-multi-account.md T2) ---
+// --- accounts schema (all-named: the accounts-own-stores design, section 1) ---
 
-test("resolveConfig() with no accounts yields the single default account (bit-for-bit today)", () => {
+test("resolveConfig() with ABSENT accounts resolves zero accounts and no auto route", () => {
   const config = resolveConfig({})
-  assert.equal(config.accounts.length, 1)
-  const [account] = config.accounts
-  assert.equal(account.name, "Mistral Vibe")
-  assert.equal(account.id, "mistral-vibe")
-  assert.equal(account.main, true)
-  assert.equal(account.credentials, undefined, "the default account uses the ORIGINAL store - no derived file")
+  assert.deepEqual(config.accounts, [])
+  assert.equal(Object.isFrozen(config.accounts), true)
+  assert.equal(config.auto, undefined)
+})
+
+test("resolveConfig() with an EMPTY accounts list also resolves zero accounts and no auto route", () => {
+  const config = resolveConfig({ accounts: [] })
+  assert.deepEqual(config.accounts, [])
+  assert.equal(Object.isFrozen(config.accounts), true)
+  assert.equal(config.auto, undefined)
+})
+
+test("resolveConfig() rejects a main own-property with the migration-naming error, never a silent strip", () => {
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: "Green", main: true }, { name: "Yellow" }] }),
+    (error) => error.message === REJECT_MAIN,
+  )
+  // Any main own-property is rejected, even main: false - the key itself is the legacy shape.
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: "Green", main: false }] }),
+    (error) => error.message === REJECT_MAIN,
+  )
+})
+
+test("an unnamed entry fails LOUDLY with the migration-naming error", () => {
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: "Yellow" }, {}] }),
+    (error) => error.message === UNNAMED_ENTRY,
+  )
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: undefined }] }),
+    (error) => error.message === UNNAMED_ENTRY,
+  )
+})
+
+test("the account name main is reserved and rejected at load time", () => {
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: "main" }, { name: "Work" }] }),
+    (error) => error.message === reservedNameError("main"),
+  )
+  // Mirrors the reserved auto namespace: the check runs on the derived slug, so any casing that slugs to main is rejected too.
+  assert.throws(
+    () => resolveConfig({ accounts: [{ name: "Main" }] }),
+    (error) => error.message === reservedNameError("Main"),
+  )
 })
 
 test("resolveConfig() derives ids and credential files from account names", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Mistral Vibe (Work)" }] })
-  assert.equal(config.accounts.length, 2)
-  const [main, work] = config.accounts
-  assert.equal(main.id, "mistral-vibe")
-  assert.equal(main.main, true)
-  assert.equal(main.credentials, undefined)
+  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe (Work)" }] })
+  assert.equal(config.accounts.length, 1)
+  const [work] = config.accounts
   assert.equal(work.id, "mistral-vibe-work", "a slug already starting with mistral-vibe is not double-prefixed")
-  assert.equal(work.main, false)
+  assert.equal(work.namespace, "mistral-vibe-work")
   assert.match(
     work.credentials,
     /[\\/]file_keyring\.mistral-vibe-work\.json$/,
     "credential file named by the slug, beside the original",
   )
-  assert.ok(work.credentials.includes(".vibe"), "the credential file lives next to the original in ~/.vibe")
+  assert.ok(work.credentials.includes(".vibe"), "the credential file lives in ~/.vibe")
 })
 
-test("resolveConfig() prefixes short account names for the provider id", () => {
+test("resolveConfig() prefixes short account names for the provider id - and prepends NOTHING", () => {
   const config = resolveConfig({ accounts: [{ name: "Work" }] })
-  assert.equal(config.accounts.length, 2, "the default main account is merged in front of the named one")
-  const work = config.accounts[1]
+  assert.equal(config.accounts.length, 1, "exactly the configured entries, nothing prepended - every account is named")
+  const work = config.accounts[0]
   assert.equal(work.id, "mistral-vibe-work")
+  assert.equal(work.namespace, "work")
   assert.match(work.credentials, /file_keyring\.work\.json$/)
 })
 
-// --- merge semantics (v2 single-provider plan slice 1) ---
+// --- the normalized Account shape (all-named, no main field) ---
 
-test("accounts without an explicit main merge the default main account in front", () => {
-  const config = resolveConfig({ accounts: [{ name: "Yellow" }] })
-  assert.deepEqual(
-    config.accounts.map((account) => [account.name, account.main, account.namespace]),
-    [
-      ["Mistral Vibe", true, undefined],
-      ["Yellow", false, "yellow"],
-    ],
-  )
-})
-
-test("an accounts array REPLACES nothing: the implicit default is never lost to the merge", () => {
-  // The footgun: `[{ name: "Yellow" }]` alone must never drop the original
-  // ~/.vibe store's account from the resolution.
-  const config = resolveConfig({ accounts: [{ name: "Yellow" }] })
-  const main = config.accounts.find((account) => account.main)
-  assert.ok(main, "the default main account survives the merge")
-  assert.equal(main.credentials, undefined, "the merged main keeps the ORIGINAL store (no derived credential file)")
-})
-
-test("an explicit main: true entry means NO prepend - the explicit entry IS the main", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Yellow" }] })
-  assert.equal(config.accounts.length, 2, "exactly the configured entries, nothing prepended")
-  assert.deepEqual(
-    config.accounts.map((account) => account.name),
-    ["Mistral Vibe", "Yellow"],
-  )
-  assert.equal(config.accounts.filter((account) => account.main).length, 1)
-})
-
-test("an unnamed main: true entry defaults its name to Mistral Vibe", () => {
-  const config = resolveConfig({ accounts: [{ main: true }, { name: "Yellow" }] })
-  const main = config.accounts.find((account) => account.main)
-  assert.equal(main.name, "Mistral Vibe")
-  assert.equal(main.id, "mistral-vibe")
-  assert.equal(main.credentials, undefined)
-  assert.equal(main.namespace, undefined)
-})
-
-test("an unnamed non-main account fails LOUDLY with the real cause", () => {
-  assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Yellow" }, {}] }),
-    (error) => /name/.test(error.message) && /main: true/.test(error.message),
-  )
-})
-
-test("the namespace field: undefined for the main account, the slug for named accounts", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Mistral Vibe (Work)" }] })
-  assert.equal(config.accounts[0].namespace, undefined, "the main account has no namespace")
-  assert.equal(config.accounts[1].namespace, "mistral-vibe-work")
-  const merged = resolveConfig({ accounts: [{ name: "Yellow" }] })
-  assert.equal(merged.accounts[0].namespace, undefined, "the merged default main has no namespace")
-  assert.equal(merged.accounts[1].namespace, "yellow")
+test("the normalized Account shape: every account carries its namespace and its own credential store, no main field", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  assert.deepEqual(config.accounts, [
+    {
+      name: "Green",
+      id: "mistral-vibe-green",
+      namespace: "green",
+      credentials: join(homedir(), ".vibe", "file_keyring.green.json"),
+    },
+    {
+      name: "Yellow",
+      id: "mistral-vibe-yellow",
+      namespace: "yellow",
+      credentials: join(homedir(), ".vibe", "file_keyring.yellow.json"),
+    },
+  ])
+  for (const account of config.accounts) {
+    assert.equal(typeof account.namespace, "string", "namespace is always defined (the slug)")
+    assert.equal(typeof account.credentials, "string", "credentials is always defined (the account's own store)")
+    assert.equal("main" in account, false, "the main field is gone from the Account shape")
+    assert.equal(account.main, undefined)
+  }
 })
 
 test("resolveConfig() rejects duplicate derived provider ids loudly", () => {
@@ -173,28 +209,11 @@ test("resolveConfig() rejects duplicate derived provider ids loudly", () => {
   )
 })
 
-test("resolveConfig() rejects more than one main account loudly", () => {
-  assert.throws(
-    () =>
-      resolveConfig({
-        accounts: [
-          { name: "A", main: true },
-          { name: "B", main: true },
-        ],
-      }),
-    (error) => /main/.test(error.message),
-  )
-})
-
-test("resolveConfig() rejects an empty accounts list loudly", () => {
-  assert.throws(() => resolveConfig({ accounts: [] }))
-})
-
 test("resolveConfig() rejects blank account names", () => {
   assert.throws(() => resolveConfig({ accounts: [{ name: "  " }] }))
 })
 
-// --- the derived auto route (v2 single-provider plan slice 1) ---
+// --- the derived auto route (2+ configured accounts) ---
 
 test("AUTO_NAMESPACE is the reserved auto namespace", async () => {
   const { AUTO_NAMESPACE: imported } = await import("../src/config.ts")
@@ -202,40 +221,26 @@ test("AUTO_NAMESPACE is the reserved auto namespace", async () => {
   assert.equal(AUTO_NAMESPACE, "auto")
 })
 
-test("the auto route is absent with 0 accounts (the default single account)", () => {
-  const config = resolveConfig({})
-  assert.equal(config.accounts.length, 1)
-  assert.equal(config.auto, undefined)
-})
-
 test("the auto route is absent with exactly 1 resolved account", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work", main: true }] })
+  const config = resolveConfig({ accounts: [{ name: "Work" }] })
   assert.equal(config.accounts.length, 1)
   assert.equal(config.auto, undefined)
 })
 
 test("the auto route appears with 2 resolved accounts, as the auto namespace", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Work" }] })
+  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }] })
   assert.deepEqual(config.auto, { namespace: "auto" })
   assert.equal(Object.isFrozen(config.auto), true)
 })
 
 test("the auto route stays present with 3 resolved accounts", () => {
-  const config = resolveConfig({
-    accounts: [{ name: "Mistral Vibe", main: true }, { name: "Work" }, { name: "Personal" }],
-  })
-  assert.deepEqual(config.auto, { namespace: "auto" })
-})
-
-test("the auto route derives from the RESOLVED list: a merged main counts", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }] })
-  assert.equal(config.accounts.length, 2, "main merged + Work")
+  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }, { name: "Gravity" }] })
   assert.deepEqual(config.auto, { namespace: "auto" })
 })
 
 test("an account whose slug is auto is rejected loudly: the namespace is reserved for the auto route", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Auto" }] }),
+    () => resolveConfig({ accounts: [{ name: "Work" }, { name: "Auto" }] }),
     (error) => /reserved/.test(error.message) && /namespace "auto"/.test(error.message),
   )
   assert.throws(
@@ -245,14 +250,14 @@ test("an account whose slug is auto is rejected loudly: the namespace is reserve
 })
 
 test("an account literally named mistral-vibe-auto is allowed: its slug is not the reserved auto namespace", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "mistral-vibe-auto" }] })
+  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "mistral-vibe-auto" }] })
   const named = config.accounts[1]
   assert.equal(named.id, "mistral-vibe-auto", "the id derivation keeps today's form")
   assert.equal(named.namespace, "mistral-vibe-auto")
 })
 
 test("the resolved config stays frozen with the auto route present", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Work" }] })
+  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }] })
   assert.equal(Object.isFrozen(config), true)
   assert.throws(() => {
     "use strict"
@@ -264,19 +269,12 @@ test("the resolved config stays frozen with the auto route present", () => {
   })
 })
 
-// --- the routing helpers (v2 single-provider plan slice 1) ---
+// --- the routing helpers (all-named: the accounts-own-stores design, section 2) ---
 
-test("parseModelRef: the truth table", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Yellow" }] })
+test("parseModelRef: the truth table (every account is named, no fallbacks)", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
   const accounts = config.accounts
-  const main = accounts.find((account) => account.main)
   const yellow = accounts.find((account) => account.namespace === "yellow")
-  // No slash: the main account, the whole string as the raw id.
-  assert.deepEqual(parseModelRef("mistral-medium-3.5", accounts, config.auto), {
-    kind: "account",
-    account: main,
-    rawId: "mistral-medium-3.5",
-  })
   // A named namespace head routes to that account, the tail is the raw id.
   assert.deepEqual(parseModelRef("yellow/mistral-medium-3.5", accounts, config.auto), {
     kind: "account",
@@ -288,19 +286,6 @@ test("parseModelRef: the truth table", () => {
     kind: "auto",
     rawId: "mistral-medium-3.5",
   })
-  // The auto head WITHOUT the auto route configured: deterministic fallback to
-  // the main account with the WHOLE original string (never a silent drop).
-  assert.deepEqual(parseModelRef("auto/x", accounts, undefined), {
-    kind: "account",
-    account: main,
-    rawId: "auto/x",
-  })
-  // A head matching no namespace: the main account, the whole string.
-  assert.deepEqual(parseModelRef("ghost/mistral-medium-3.5", accounts, config.auto), {
-    kind: "account",
-    account: main,
-    rawId: "ghost/mistral-medium-3.5",
-  })
   // The split happens at the FIRST slash only; the tail is whatever follows.
   assert.deepEqual(parseModelRef("yellow/a/b", accounts, config.auto), {
     kind: "account",
@@ -309,21 +294,69 @@ test("parseModelRef: the truth table", () => {
   })
 })
 
-test("parseModelRef requires the resolved account list (the main account must be present)", () => {
-  assert.throws(() => parseModelRef("mistral-medium-3.5", [], undefined), /main/)
+test("parseModelRef: a no-slash reference fails LOUDLY naming the configured namespaces", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  assert.throws(
+    () => parseModelRef("mistral-medium-3.5", config.accounts, config.auto),
+    (error) => error.message === unprefixedRefError("mistral-medium-3.5", "green, yellow"),
+  )
 })
 
-test("namespacedModelId: the main account's ids stay unprefixed, named accounts get namespace/rawId", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Yellow" }] })
-  const [main, yellow] = config.accounts
-  assert.equal(namespacedModelId(main, "mistral-medium-3.5"), "mistral-medium-3.5")
-  assert.equal(namespacedModelId(yellow, "mistral-medium-3.5"), "yellow/mistral-medium-3.5")
+test("parseModelRef: an unknown namespace head fails LOUDLY, never an auto-route and never a fallback", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  assert.throws(
+    () => parseModelRef("ghost/mistral-medium-3.5", config.accounts, config.auto),
+    (error) => error.message === unknownNamespaceError("ghost/mistral-medium-3.5", "ghost", "green, yellow"),
+  )
 })
 
-test("namespacedModelId and parseModelRef round-trip", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe", main: true }, { name: "Yellow" }] })
-  const accounts = config.accounts
-  const yellow = accounts.find((account) => account.namespace === "yellow")
-  const parsed = parseModelRef(namespacedModelId(yellow, "mistral-medium-3.5"), accounts, config.auto)
-  assert.deepEqual(parsed, { kind: "account", account: yellow, rawId: "mistral-medium-3.5" })
+test("parseModelRef: the auto head without the auto route fails LOUDLY naming the account count", () => {
+  const two = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  // The route exists at 2+ accounts; a caller passing auto: undefined still gets the loud error.
+  assert.throws(
+    () => parseModelRef("auto/x", two.accounts, undefined),
+    (error) => error.message === autoWithoutRouteError("auto/x", two.accounts),
+  )
+  const one = resolveConfig({ accounts: [{ name: "Green" }] })
+  assert.throws(
+    () => parseModelRef("auto/x", one.accounts, one.auto),
+    (error) => error.message === autoWithoutRouteError("auto/x", one.accounts),
+  )
+})
+
+test("parseModelRef against an EMPTY account list fails LOUDLY with the add-first pointer", () => {
+  // Zero accounts is a valid resolution; every reference then fails via the loud paths.
+  assert.throws(
+    () => parseModelRef("mistral-medium-3.5", [], undefined),
+    (error) => error.message === unprefixedRefError("mistral-medium-3.5", NONE_RENDERING),
+  )
+  assert.throws(
+    () => parseModelRef("ghost/mistral-medium-3.5", [], undefined),
+    (error) => error.message === unknownNamespaceError("ghost/mistral-medium-3.5", "ghost", NONE_RENDERING),
+  )
+})
+
+test("namespacedModelId: EVERY account's id is namespace-prefixed, <slug>/<rawId>", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  for (const account of config.accounts) {
+    assert.equal(namespacedModelId(account, "mistral-medium-3.5"), `${account.namespace}/mistral-medium-3.5`)
+  }
+  assert.equal(namespacedModelId(config.accounts[0], "mistral-medium-3.5"), "green/mistral-medium-3.5")
+})
+
+test("namespacedModelId and parseModelRef round-trip for every account", () => {
+  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  for (const account of config.accounts) {
+    const parsed = parseModelRef(namespacedModelId(account, "mistral-medium-3.5"), config.accounts, config.auto)
+    assert.deepEqual(parsed, { kind: "account", account, rawId: "mistral-medium-3.5" })
+  }
+})
+
+test("validateNewAccountName rejects the reserved name main on the command path too", () => {
+  const result = validateNewAccountName("main", [])
+  assert.equal(result.ok, false)
+  assert.equal(result.cause, reservedNameError("main"))
+  const cased = validateNewAccountName("Main", [])
+  assert.equal(cased.ok, false)
+  assert.equal(cased.cause, reservedNameError("Main"))
 })

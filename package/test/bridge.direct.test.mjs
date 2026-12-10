@@ -2,12 +2,23 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { environment } from "../src/process.ts"
 import { runBridge, vibePython, bridgePath } from "./helpers.mjs"
 
-// The bridge child must receive exactly the environment the plugin injects —
-// these tests run bridge.py the way the opencode server does.
-const bridgeEnv = () => JSON.parse(environment())
+// The bridge child must receive exactly the environment the plugin injects:
+// these tests run bridge.py the way the opencode server does. All-named:
+// environment() takes the account whose credential store the child binds to,
+// and these tests exercise the machine's REAL login, which lives in the vibe
+// CLI's own original store.
+const directAccount = {
+  name: "Direct",
+  id: "mistral-vibe-direct",
+  namespace: "direct",
+  credentials: join(homedir(), ".vibe", "file_keyring.json"),
+}
+const bridgeEnv = () => JSON.parse(environment(directAccount))
 
 test("the platform credential resolves through the injected environment", async () => {
   // The regression test for the "Mistral Vibe is not logged in" failure: the
