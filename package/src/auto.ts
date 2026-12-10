@@ -41,8 +41,6 @@ export interface AutoAccountState {
 export interface SelectInput {
   /** The account id. */
   id: string
-  /** True for the account using the original ~/.vibe credential store. */
-  main: boolean
   /** The account's position in the configured order (final tie-break). */
   index: number
   /** Whether the account's catalog offers the requested model (authenticated). */
@@ -221,20 +219,18 @@ export function noteBudgetExhausted(accountId: string, now: number = Date.now())
 
 // --- the selection policy (pure) ---
 
-const mainFirst = (a: SelectInput, b: SelectInput): number => (a.main === b.main ? 0 : a.main ? -1 : 1)
-
 const byBudget = (a: SelectInput, b: SelectInput): number =>
   (b.budgetRemaining ?? Number.NEGATIVE_INFINITY) - (a.budgetRemaining ?? Number.NEGATIVE_INFINITY) ||
   a.rateLimitCount - b.rateLimitCount ||
-  mainFirst(a, b) ||
   a.index - b.index
 
-const byCooldown = (a: SelectInput, b: SelectInput): number =>
-  a.cooldownUntil - b.cooldownUntil || mainFirst(a, b) || a.index - b.index
+const byCooldown = (a: SelectInput, b: SelectInput): number => a.cooldownUntil - b.cooldownUntil || a.index - b.index
 
 /**
  * The pure selection policy: rank by remaining budget (undefined last, as
- * -Infinity), then recent 429s asc, then main first, then config order.
+ * -Infinity), then recent 429s asc, then config order (the account earlier
+ * in the configured accounts array wins full ties - there is no privileged
+ * account).
  * Accounts in a 429 cooldown are skipped whenever another viable account
  * exists; when none is viable the soonest cooldown still serves - a recurring
  * real 429 surfaces unmasked. An exhausted (<= 0) budget stays eligible and
@@ -297,7 +293,6 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
       const state = autoState(account.id)
       return {
         id: account.id,
-        main: account.main,
         index,
         hasModel: hasModel(account.id, modelId),
         budgetRemaining: state.budget?.remaining,

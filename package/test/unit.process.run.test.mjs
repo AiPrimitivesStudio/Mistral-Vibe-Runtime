@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test, beforeEach, afterEach } from "node:test"
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -23,6 +23,11 @@ configure({
 const baseline = () => configure({ config: resolveConfig({ python: vibePython() }) })
 
 const pidFile = join(tmpdir(), `fake-bridge-run-${process.pid}.pid`)
+// The all-named required accounts: every run() call carries a real account
+// (the old keyless call keyed the warm pool and the observations as "default",
+// which died with the main concept).
+const accountA = { name: "A", id: "mistral-vibe-a", namespace: "a", credentials: join(tmpdir(), "a.json") }
+const accountB = { name: "B", id: "mistral-vibe-b", namespace: "b", credentials: join(tmpdir(), "b.json") }
 const generate = (scenario) => ({ type: "generate", scenario, pidFile, messages: [], tools: [] })
 const readPid = () => parseInt(writeRead(pidFile), 10)
 import { readFileSync as _readFileSync } from "node:fs"
@@ -67,14 +72,14 @@ afterEach(() => {
 
 test("run() resolves a catalog event and exposes it to the caller", async () => {
   const { events, emit } = collect()
-  await run({ type: "probe" }, emit, new AbortController().signal)
+  await run({ type: "probe" }, emit, new AbortController().signal, accountA)
   assert.equal(events.at(-1).type, "catalog")
   assert.equal(events.at(-1).source, "remote")
 })
 
 test("run() streams text and reasoning events before the result", async () => {
   const { events, emit } = collect()
-  await run(generate("stream"), emit, new AbortController().signal)
+  await run(generate("stream"), emit, new AbortController().signal, accountA)
   assert.deepEqual(
     events.map((event) => event.type),
     ["reasoning", "text", "text", "result"],
@@ -85,7 +90,7 @@ test("run() streams text and reasoning events before the result", async () => {
 test("run() rejects with the bridge error as an APICallError carrying the status", async () => {
   const { emit } = collect()
   await assert.rejects(
-    run(generate("bridge-error"), emit, new AbortController().signal),
+    run(generate("bridge-error"), emit, new AbortController().signal, accountA),
     (error) => APICallError.isInstance(error) && error.message === "boom from fake bridge" && error.statusCode === 402,
   )
 })
@@ -93,7 +98,7 @@ test("run() rejects with the bridge error as an APICallError carrying the status
 test("run() rejects a rate-limited call with the forwarded headers on the APICallError", async () => {
   const { emit } = collect()
   await assert.rejects(
-    run(generate("bridge-error-headers"), emit, new AbortController().signal),
+    run(generate("bridge-error-headers"), emit, new AbortController().signal, accountA),
     (error) =>
       APICallError.isInstance(error) &&
       error.statusCode === 429 &&
@@ -111,7 +116,6 @@ test("run() rejects a rate-limited call with the forwarded headers on the APICal
 
 test("a 429 error event puts only the serving account into cooldown", async () => {
   resetAutoState()
-  const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
   const before = Date.now()
   await assert.rejects(
     run(generate("bridge-error-headers"), collect().emit, new AbortController().signal, accountA),
@@ -126,19 +130,21 @@ test("a 429 error event puts only the serving account into cooldown", async () =
   assert.equal(autoState("mistral-vibe-b").cooldownUntil, 0, "account B must stay cooldown-free")
 })
 
-test("a 429 without an account records the default account's cooldown", async () => {
+test("run() without an account rejects: the account is REQUIRED, no default key exists (429)", async () => {
   resetAutoState()
-  const before = Date.now()
+  // No bridge may ever spawn for a keyless call: the old code ran the bridge
+  // under the "default" key and recorded its cooldown there.
+  rmSync(pidFile, { force: true })
   await assert.rejects(
     run(generate("bridge-error-headers"), collect().emit, new AbortController().signal),
-    (error) => APICallError.isInstance(error) && error.statusCode === 429,
+    "the keyless run is the missing-account programming error, never a default account",
   )
-  assert.ok(autoState("default").cooldownUntil > before, "the keyless 429 lands on the default account")
+  assert.equal(existsSync(pidFile), false, "no bridge was ever spawned for a keyless run")
+  assert.equal(autoState("default").cooldownUntil, 0, "no 'default' cooldown key is recorded")
 })
 
 test("a 402 error event marks only the serving account's budget exhausted", async () => {
   resetAutoState()
-  const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
   recordBudget("mistral-vibe-a", { remaining: 500 }, Date.now() - 1000)
   await assert.rejects(
     run(generate("bridge-error"), collect().emit, new AbortController().signal, accountA),
@@ -150,13 +156,13 @@ test("a 402 error event marks only the serving account's budget exhausted", asyn
   assert.equal(autoState("mistral-vibe-b").budget, undefined, "account B must stay untouched")
 })
 
-test("a 402 without an account records the default account's exhaustion", async () => {
+test("run() without an account rejects and records no exhaustion (no default budget key) (402)", async () => {
   resetAutoState()
   await assert.rejects(
     run(generate("bridge-error"), collect().emit, new AbortController().signal),
-    (error) => APICallError.isInstance(error) && error.statusCode === 402,
+    "the keyless run is the missing-account programming error, never a default account",
   )
-  assert.equal(autoState("default").budget?.remaining, 0, "the keyless 402 lands on the default account")
+  assert.equal(autoState("default").budget, undefined, "no 'default' exhaustion key is recorded")
 })
 
 test("a result event logs the completion's cache numbers with the serving account", async () => {
@@ -166,7 +172,6 @@ test("a result event logs the completion's cache numbers with the serving accoun
   const original = console.log
   console.log = (...parts) => logged.push(parts.map(String).join(" "))
   try {
-    const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
     const { events, emit } = collect()
     await run({ ...generate("stream"), model: "fake-model" }, emit, new AbortController().signal, accountA)
     assert.equal(events.at(-1).type, "result")
@@ -188,7 +193,7 @@ test("a result event logs the completion's cache numbers with the serving accoun
 
 test("run() resolves a budget request with the terminal budget event", async () => {
   const { events, emit } = collect()
-  await run({ type: "budget" }, emit, new AbortController().signal)
+  await run({ type: "budget" }, emit, new AbortController().signal, accountA)
   assert.deepEqual(
     events.map((event) => event.type),
     ["budget"],
@@ -201,7 +206,7 @@ test("run() resolves a budget request with the terminal budget event", async () 
 test("run() rejects an error event without status as a plain Error", async () => {
   const { emit } = collect()
   await assert.rejects(
-    run(generate("bridge-error-no-status"), emit, new AbortController().signal),
+    run(generate("bridge-error-no-status"), emit, new AbortController().signal, accountA),
     (error) =>
       error instanceof Error &&
       !APICallError.isInstance(error) &&
@@ -212,7 +217,7 @@ test("run() rejects an error event without status as a plain Error", async () =>
 
 test("run() rejects invalid JSON from the bridge", async () => {
   const { emit } = collect()
-  await assert.rejects(run(generate("invalid-json"), emit, new AbortController().signal), (error) =>
+  await assert.rejects(run(generate("invalid-json"), emit, new AbortController().signal, accountA), (error) =>
     /Invalid response from the Mistral Vibe bridge/.test(error.message),
   )
 })
@@ -220,7 +225,7 @@ test("run() rejects invalid JSON from the bridge", async () => {
 test("run() rejects events that fail the protocol schema, naming the failing field", async () => {
   const { emit } = collect()
   await assert.rejects(
-    run(generate("schema-invalid"), emit, new AbortController().signal),
+    run(generate("schema-invalid"), emit, new AbortController().signal, accountA),
     (error) =>
       /Invalid response from the Mistral Vibe bridge/.test(error.message) &&
       /schema error at models\.0\./.test(error.message),
@@ -230,35 +235,35 @@ test("run() rejects events that fail the protocol schema, naming the failing fie
 test("run() rejects data emitted after the final event", async () => {
   const { emit } = collect()
   await assert.rejects(
-    run(generate("data-after-terminal"), emit, new AbortController().signal),
+    run(generate("data-after-terminal"), emit, new AbortController().signal, accountA),
     (error) => error.message === "Data after final Vibe response",
   )
 })
 
 test("run() rejects when the bridge exits without a final event", async () => {
   const { emit } = collect()
-  await assert.rejects(run(generate("no-terminal"), emit, new AbortController().signal), (error) =>
+  await assert.rejects(run(generate("no-terminal"), emit, new AbortController().signal, accountA), (error) =>
     /stopped before completing/.test(error.message),
   )
 })
 
 test("run() rejects on a nonzero exit code", async () => {
   const { emit } = collect()
-  await assert.rejects(run(generate("nonzero-exit"), emit, new AbortController().signal), (error) =>
+  await assert.rejects(run(generate("nonzero-exit"), emit, new AbortController().signal, accountA), (error) =>
     /stopped before completing/.test(error.message),
   )
 })
 
 test("run() rejects trailing bytes after the final event", async () => {
   const { emit } = collect()
-  await assert.rejects(run(generate("trailing-bytes"), emit, new AbortController().signal), (error) =>
+  await assert.rejects(run(generate("trailing-bytes"), emit, new AbortController().signal, accountA), (error) =>
     /stopped before completing/.test(error.message),
   )
 })
 
 test("run() rejects an oversized protocol message", async () => {
   const { emit } = collect()
-  await assert.rejects(run(generate("oversized"), emit, new AbortController().signal), (error) =>
+  await assert.rejects(run(generate("oversized"), emit, new AbortController().signal, accountA), (error) =>
     /oversized protocol message/.test(error.message),
   )
 })
@@ -267,7 +272,7 @@ test("run() aborts a hanging bridge with the signal reason", async () => {
   const abort = new AbortController()
   abort.abort(new Error("user pressed escape"))
   await assert.rejects(
-    run(generate("hang"), collect().emit, abort.signal),
+    run(generate("hang"), collect().emit, abort.signal, accountA),
     (error) => error.message === "user pressed escape",
   )
 })
@@ -281,7 +286,10 @@ test("run() aborts mid-flight when the signal fires later", async () => {
     events.push(event)
     abort.abort(new Error("cancelled mid-flight"))
   }
-  await assert.rejects(run(generate("hang"), emit, abort.signal), (error) => error.message === "cancelled mid-flight")
+  await assert.rejects(
+    run(generate("hang"), emit, abort.signal, accountA),
+    (error) => error.message === "cancelled mid-flight",
+  )
   assert.equal(events.length, 1, "the abort must fire after the first event, mid-flight")
 })
 
@@ -289,7 +297,7 @@ test("run() rejects when the Python executable cannot start", async () => {
   configure({ config: resolveConfig({ python: "Z:\\definitely\\not\\an\\executable.exe" }) })
   try {
     await assert.rejects(
-      run(generate(), collect().emit, new AbortController().signal),
+      run(generate(), collect().emit, new AbortController().signal, accountA),
       (error) => /Cannot start the Mistral Vibe Python environment/.test(error.message) && /ENOENT/.test(error.message),
     )
   } finally {
@@ -304,7 +312,7 @@ test("a prewarmed worker is reused by the next generate request", async () => {
   process.env.FAKE_BRIDGE_WARM_PID_FILE = warmPidFile
   try {
     const first = collect()
-    await run(generate(), first.emit, new AbortController().signal)
+    await run(generate(), first.emit, new AbortController().signal, accountA)
     const coldPid = readPid()
     // The standby worker spawned for the next request registers its pid.
     const warmPid = await waitForWarmPid(warmPidFile)
@@ -312,11 +320,11 @@ test("a prewarmed worker is reused by the next generate request", async () => {
     assert.notEqual(warmPid, coldPid)
 
     const second = collect()
-    await run(generate(), second.emit, new AbortController().signal)
+    await run(generate(), second.emit, new AbortController().signal, accountA)
     assert.equal(readPid(), warmPid, "second request must reuse the warm worker")
 
     const third = collect()
-    await run(generate(), third.emit, new AbortController().signal)
+    await run(generate(), third.emit, new AbortController().signal, accountA)
     assert.notEqual(readPid(), warmPid, "third request takes the next warm worker")
   } finally {
     process.env.FAKE_BRIDGE_WARM_PID_FILE = warmFileDefault
@@ -367,7 +375,7 @@ test("run() settles on an abort while the interpreter is still resolving (no chi
   const controller = new AbortController()
   const reason = new Error("aborted while resolving")
   try {
-    const settled = run({ type: "probe" }, collect().emit, controller.signal)
+    const settled = run({ type: "probe" }, collect().emit, controller.signal, accountA)
     // Let the run reach the stalled probe (interpreter startup + the
     // sitecustomize loop), then abort with no child in existence.
     await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -434,12 +442,12 @@ test("changing the environment discards the warm worker", async () => {
   process.env.VIBE_TEST_ENV_MARKER = "one"
   try {
     const one = collect()
-    await run(generate(), one.emit, new AbortController().signal)
+    await run(generate(), one.emit, new AbortController().signal, accountA)
     const pidOne = readPid()
 
     process.env.VIBE_TEST_ENV_MARKER = "two"
     const two = collect()
-    await run(generate(), two.emit, new AbortController().signal)
+    await run(generate(), two.emit, new AbortController().signal, accountA)
     assert.notEqual(readPid(), pidOne, "env change must prevent warm reuse")
   } finally {
     // Restore even when an assertion fails: the leftover marker would change
@@ -449,12 +457,12 @@ test("changing the environment discards the warm worker", async () => {
   }
 })
 
-test("environment() reflects a changed environment", () => {
-  const before = environment()
+test("environment(account) reflects a changed environment", () => {
+  const before = environment(accountA)
   const previous = process.env.VIBE_TEST_ENV_MARKER
   process.env.VIBE_TEST_ENV_MARKER = "changed"
   try {
-    assert.notEqual(environment(), before)
+    assert.notEqual(environment(accountA), before)
   } finally {
     if (previous === undefined) delete process.env.VIBE_TEST_ENV_MARKER
     else process.env.VIBE_TEST_ENV_MARKER = previous
@@ -535,8 +543,6 @@ test("python() throws when no Vibe installation can be found", async () => {
 // --- prewarm pool (multi-account T3) ---
 
 test("the prewarm pool keeps one worker per account with no cross-account reuse", async () => {
-  const accountA = { name: "A", id: "mistral-vibe-a", main: false, credentials: join(tmpdir(), "a.json") }
-  const accountB = { name: "B", id: "mistral-vibe-b", main: false, credentials: join(tmpdir(), "b.json") }
   const request = (pidFile) => ({ type: "generate", scenario: "stream", pidFile, messages: [], tools: [] })
   const pidOf = (path) => parseInt(writeRead(path), 10)
   const dir = tempDirs[tempDirs.length - 1]
