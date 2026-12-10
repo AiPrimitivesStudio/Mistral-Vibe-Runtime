@@ -565,6 +565,61 @@ def main():
         message,
     )
 
+    # An upstream edge failure (a Cloudflare 502 bad-gateway page from
+    # api.mistral.ai) embeds a whole HTML document in the SDK error text:
+    # the markup wall must not flood OpenCode's retry banner, but the real
+    # cause - the page title, the SDK status line and the Cloudflare Ray
+    # ID - must survive. Compaction must never mask: an HTML page without
+    # a title or Ray ID keeps its original text verbatim.
+    class _HtmlBodyResponse:
+        status_code = 502
+        request = _FakeRequest()
+        headers = {"Retry-After": "60"}
+
+    class _HtmlBodyError(Exception):
+        raw_response = _HtmlBodyResponse()
+
+        def __str__(self):
+            return (
+                'API error occurred: Status 502 Content-Type "text/html; charset=UTF-8". Body: '
+                "<!DOCTYPE html><html><head><title>mistral.ai | 502: Bad gateway</title></head>"
+                "<body>Bad gateway <span>Error code 502</span> "
+                "Cloudflare Ray ID: <strong>a6787f32c9fa28c1</strong></body></html>"
+            )
+
+    result = bridge.bridge_error_message(_HtmlBodyError())
+    check("html 502 status passes through", result.get("status") == 502, result)
+    check(
+        "html markup is elided from the user-facing message",
+        "<html" not in result["message"] and "<body" not in result["message"] and "<!DOCTYPE" not in result["message"],
+        result,
+    )
+    check("the real cause stays (page title)", "mistral.ai | 502: Bad gateway" in result["message"], result)
+    check("the sdk status line stays", "Status 502" in result["message"], result)
+    check("the cloudflare ray id stays", "a6787f32c9fa28c1" in result["message"], result)
+    check("the exception class name stays", "_HtmlBodyError" in result["message"], result)
+    check("html compaction states the elision", "HTML body elided" in result["message"], result)
+    check(
+        "retry-after header still forwarded on html errors",
+        result.get("headers", {}).get("retry-after") == "60",
+        result,
+    )
+
+    result = bridge.bridge_error_message(Exception("<html><body>weird edge page</body></html>"))
+    check(
+        "compaction never masks: title-less html keeps the original text",
+        "weird edge page" in result["message"],
+        result,
+    )
+
+    plain = Exception('HTTP 402: {"message":"billing_api_budget_exhausted"}')
+    result = bridge.bridge_error_message(plain)
+    check(
+        "html-free messages stay untouched",
+        'HTTP 402: {"message":"billing_api_budget_exhausted"}' in result["message"],
+        result,
+    )
+
     if failures:
         print(f"FAILED: {len(failures)}")
         sys.exit(1)
