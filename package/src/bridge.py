@@ -65,6 +65,41 @@ def forwarded_rate_limit_headers(response):
     return forwarded or None
 
 
+_HTML_BODY_MARKERS = ("<html", "<!doctype html", "<body")
+
+
+def compact_html_body(message):
+    """Collapse an HTML error page embedded in an exception message.
+
+    Upstream edge failures (a Cloudflare 502 bad-gateway page from
+    api.mistral.ai) embed a whole HTML document in the SDK error text; that
+    markup wall must not flood OpenCode's retry banner. The page's own
+    title and the Cloudflare Ray ID ARE the real cause, so they stay; the
+    markup goes. Compaction never masks: without a title or a Ray ID the
+    original text is kept verbatim, and HTML-free messages are untouched.
+    """
+    lowered = message.lower()
+    found = [lowered.find(marker) for marker in _HTML_BODY_MARKERS]
+    starts = [i for i in found if i >= 0]
+    if not starts:
+        return message
+    start = min(starts)
+    page = message[start:]
+    title = re.search(r"<title[^>]*>(.*?)</title>", page, re.IGNORECASE | re.DOTALL)
+    plain = re.sub(r"<[^>]+>", " ", page)
+    ray = re.search(r"Cloudflare Ray ID:\s*([0-9a-f]{16})", plain, re.IGNORECASE)
+    parts = []
+    if title:
+        parts.append(re.sub(r"\s+", " ", title.group(1)).strip())
+    if ray:
+        parts.append(f"Cloudflare Ray ID: {ray.group(1)}")
+    if not parts:
+        return message
+    prefix = message[:start].rstrip()
+    summary = "; ".join(parts) + " (HTML body elided)"
+    return f"{prefix} {summary}"
+
+
 def bridge_error_message(error):
     """Turn an exception into an error event with the real cause, status included.
 
@@ -78,7 +113,7 @@ def bridge_error_message(error):
     response = getattr(error, "response", None)
     if not isinstance(status, int) and response is not None:
         status = getattr(response, "status_code", None)
-    message = redact_secrets(f"{type(error).__name__}: {error}")
+    message = compact_html_body(redact_secrets(f"{type(error).__name__}: {error}"))
     event = {"type": "error", "message": message}
     # SDKError keeps the whole httpx response on `raw_response` (its own
     # `status_code` attribute does not exist); some errors expose `.response`.
