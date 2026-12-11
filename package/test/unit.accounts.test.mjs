@@ -13,8 +13,8 @@ import { _setLoginDeps, _setSpawn, onboardLogin, oidcLoginDriver } from "../src/
 // The guided login (v3 - the headless OIDC driver): the Rust `vibe --setup` TUI
 // cannot run without an interactive terminal, so the old launch (stdio ignore,
 // close-resolves) died instantly, never opened a browser, and the plugin
-// blind-polled the store for 10 minutes - a never-mask violation (bug #841 is
-// the Windows keyring failure that shaped the env). The fix: the plugin ships
+// blind-polled the store for 10 minutes - a never-mask violation (the
+// file-keyring environment shaped the driver). The fix: the plugin ships
 // a HEADLESS driver (src/oidc_login.py, modeled on the proven
 // vibe-oidc-login.py) that drives vibe's own OIDC service (the loopback
 // callback server, the token exchange, the keyring save), prints AUTH_URL for
@@ -98,7 +98,7 @@ test("launchDefault spawns the INTERPRETER with the shipped driver, piped output
   assert.equal(options.windowsHide, true)
   const env = options.env
   assert.equal(env.VIBE_CLI_OIDC_ENABLED, "1")
-  assert.equal(env.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring", "the file keyring is selected (bug #841)")
+  assert.equal(env.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring", "the file keyring is selected")
   assert.ok(
     (env.PYTHONPATH ?? "").includes("src"),
     "the keyring backend is importable from the plugin's own src directory (shipped, not hand-provisioned)",

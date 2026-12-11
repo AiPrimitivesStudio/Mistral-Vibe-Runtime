@@ -7,9 +7,9 @@ This driver instead uses vibe's own headless sign-in machinery
 (vibe.setup.auth._oidc_service, shipped with vibe 3.1.3): it starts the OIDC
 attempt, runs the loopback callback server (127.0.0.1:8766), exchanges the
 code and saves the tokens through the keyring backend - exactly the
-PYTHON_KEYRING_BACKEND / VIBE_FILE_KEYRING_PATH environment the plugin injects
-(the Windows Credential Manager rejects the ~2KB token blob, mistral-vibe#841;
-modeled on the proven vibe-oidc-login.py at the monorepo root).
+PYTHON_KEYRING_BACKEND / VIBE_FILE_KEYRING_PATH environment the plugin injects,
+so the tokens land in the account's own JSON-file store (modeled on the proven
+vibe-oidc-login.py at the monorepo root).
 
 Protocol on stdout (one line each, flushed):
   ATTEMPT: <id>      the sign-in attempt id
