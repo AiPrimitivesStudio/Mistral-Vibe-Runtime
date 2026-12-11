@@ -179,6 +179,12 @@ def extract_oidc_token(extra_headers):
 BUDGET_TIMEOUT_S = 10
 BUDGET_PATH = "billing/budget"
 
+# Mid-stream silence bound (seconds): the runtime owns the between-chunks
+# guard so it holds regardless of the host's TS idle bound or the user's
+# vibe config. TTFT is NOT bounded here - the TS-side request idle bound
+# (300s) covers slow-but-healthy first tokens.
+STREAM_IDLE_TIMEOUT_S = 120
+
 # Live model prices. The Vibe model-catalog endpoint carries no pricing and no
 # first-party pricing route answers under the OIDC credential, so the bridge
 # polls the machine-readable public price list (models.dev, which mirrors
@@ -774,7 +780,7 @@ async def main():
         extra_headers=with_user_agent(provider.extra_headers, provider.backend),
         emits_finish_reason=provider.emits_finish_reason,
         timeout_s=config.api_timeout,
-        stream_idle_timeout_s=config.api_stream_idle_timeout or None,
+        stream_idle_timeout_s=STREAM_IDLE_TIMEOUT_S,
         # OpenCode owns retries; replaying a partially emitted stream duplicates it.
         retry_max_elapsed_time_s=0,
         enable_system_trust_store=config.enable_system_trust_store,
