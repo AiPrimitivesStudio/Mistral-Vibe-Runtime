@@ -56,7 +56,7 @@ test("environment(account) injects the OIDC/keyring variables the bridge needs",
   // The file-keyring backend SHIPS WITH the plugin: PYTHONPATH points at
   // the plugin's own src directory (where vibe_file_keyring.py lives), NOT
   // at a hand-provisioned ~/.vibe/pylibs. Fresh installs work with zero
-  // manual setup (the #841 fix must never depend on a file nobody ships).
+  // manual setup (the keyring backend must never depend on a file nobody ships).
   const pluginSrc = fileURLToPath(new URL("../src/", import.meta.url))
   assert.ok(
     env.PYTHONPATH.split(delimiter).some((path) => samePath(path, pluginSrc)),
