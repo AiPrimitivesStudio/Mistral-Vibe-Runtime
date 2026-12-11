@@ -8,7 +8,7 @@ The Mistral Vibe runtime library: the TypeScript and Python core that executes M
 ## What it provides
 
 - **The bridge**: `src/bridge.py`, a Python process speaking a small NDJSON protocol over stdio, which calls Mistral's API through Vibe's own completion adapter with the Vibe OIDC credential - so usage meters against the Vibe plan, never a raw API key budget. `process.ts` owns the process pool (one prewarmed worker per account, flow-safe reuse, unconditional aborts).
-- **The account model**: `config.ts` - the `accounts` configuration with the merged default main account, per-account credential stores, and the model-id namespaces (`<slug>/<model>`, `auto/<model>`).
+- **The account model**: `config.ts` - the all-named `accounts` configuration (every account named, each with its own per-account credential store), and the model-id namespaces (`<slug>/<model>`, `auto/<model>`).
 - **The auto router**: `auto.ts` - per-request account selection by remaining Vibe plan budget, then 429 cooldowns, with the refresh-on-missing-model retry.
 - **The runtime bootstrap**: `runtime.ts` - the pinned Python runtime (`mistral-vibe` 3.1.x) discovery, the plugin-managed install, and the compatibility gate.
 - **The login machinery**: `accounts.ts` with `oidc_login.py`, the shipped headless OIDC sign-in driver that relays its authorization URL and writes the account's own credential store (the Windows Credential Manager fix rides along: `vibe_file_keyring.py`).

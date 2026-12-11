@@ -1,9 +1,10 @@
 ﻿import { spawn } from "node:child_process"
 import type { ChildProcessByStdio } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { randomBytes } from "node:crypto"
+import { readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { createInterface } from "node:readline"
 import type { Readable } from "node:stream"
-import { join, dirname } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import type { Account } from "./config.js"
@@ -22,7 +23,7 @@ import type { Account } from "./config.js"
 // construction. All launch/time/filesystem operations are injectable, so
 // the flow is testable offline and deterministically.
 
-/** The original (default) Vibe credential store - the main account's login. */
+/** The vibe CLI's own original credential store: never a plugin account's target - the copy helper's default SOURCE. */
 export const originalStorePath = () => join(homedir(), ".vibe", "file_keyring.json")
 
 /** The file-keyring backend SHIPS WITH THE PLUGIN (src/vibe_file_keyring.py - the #841 fix). */
@@ -180,24 +181,23 @@ const loginArgvDefault = async (): Promise<readonly string[]> => {
 }
 
 /**
- * Run the guided login for an account (or the main account when undefined):
- * launch the shipped headless OIDC driver with the file-keyring environment
- * (the Windows bug #841 fix) plus VIBE_FILE_KEYRING_PATH for named accounts -
- * the login writes DIRECTLY into the account's own store - and wait for the
- * store to receive the new credential. The driver's exit is the sign-in's
+ * Run the guided login for the REQUIRED account: launch the shipped headless
+ * OIDC driver with the file-keyring environment (the Windows bug #841 fix)
+ * and VIBE_FILE_KEYRING_PATH at the account's OWN store - the login writes
+ * DIRECTLY into it, the original store is never in the flow - and wait for
+ * the store to receive the new credential. The driver's exit is the sign-in's
  * verdict: a failure REJECTS immediately with the real captured output; a
  * clean exit resolves and the store poll confirms the credential landed.
  * Resolves { status: "completed", authUrl } once the store changed,
- * { status: "timeout" } after timeoutMs. The original store is never in the
- * flow for named accounts.
+ * { status: "timeout" } after timeoutMs.
  */
-export async function onboardLogin(account: Account | undefined, deps: LoginDeps = {}): Promise<LoginResult> {
+export async function onboardLogin(account: Account, deps: LoginDeps = {}): Promise<LoginResult> {
   // The module test seam (_setLoginDeps) overrides per key when set (launch,
   // read, time - whatever it provides); keys the caller passed and the seam
   // does not set (confirmLogin's onAuthUrl relay) survive. `undefined`
   // restores production entirely.
   const effective: LoginDeps = { ...deps, ...overrideDeps }
-  const storePath = account?.credentials ?? originalStorePath()
+  const storePath = account.credentials
   const now = effective.now ?? Date.now
   const pollMs = effective.pollMs ?? 2000
   const deadline = now() + (effective.timeoutMs ?? 600_000)
@@ -221,7 +221,9 @@ export async function onboardLogin(account: Account | undefined, deps: LoginDeps
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
   }
-  if (account?.credentials !== undefined) env.VIBE_FILE_KEYRING_PATH = account.credentials
+  // The account's own store is ALWAYS the target: there is no default
+  // account, so the VIBE_FILE_KEYRING_PATH override is unconditional.
+  env.VIBE_FILE_KEYRING_PATH = account.credentials
 
   const argv = await resolveArgv()
   let reportedUrl: string | undefined
@@ -255,9 +257,109 @@ export async function onboardLogin(account: Account | undefined, deps: LoginDeps
   return { status: await storePoll, authUrl: reportedUrl }
 }
 
+// --- the optional copy (design section 4): the one-time original-store copy --
+
+/**
+ * The verdict of the one-time original-store copy: the bytes were copied to
+ * the target, the target already existed (never overwritten - "already
+ * claimed by another account" resolves here), or the source was absent (the
+ * flow continues into the guided sign-in, which starts fresh).
+ */
+export type CopyResult =
+  { status: "copied" } | { status: "skipped-target-exists" } | { status: "skipped-source-absent" }
+
+/**
+ * The one-time copy's injectable filesystem (the LoginDeps pattern): every
+ * operation defaults to the real fs and can be substituted offline. The
+ * SOURCE is only ever READ - no dep writes, moves, or deletes it.
+ */
+export interface CopyDeps {
+  /** The source path to copy FROM. Default: originalStorePath(). */
+  sourcePath?: () => string
+  /** Whether a path exists. Default: a stat probe (ENOENT = absent, any other error throws). */
+  exists?: (path: string) => Promise<boolean>
+  /** Read the source's raw bytes. Default: fs.readFile. */
+  read?: (path: string) => Promise<Buffer>
+  /** Write the temp file's bytes. Default: fs.writeFile. */
+  write?: (path: string, bytes: Buffer) => Promise<void>
+  /** Atomically rename the temp file onto the target. Default: fs.rename. */
+  rename?: (from: string, to: string) => Promise<void>
+  /** Remove the temp file after a failed copy (best-effort). Default: fs.rm with force. */
+  remove?: (path: string) => Promise<void>
+}
+
+const existsDefault = async (path: string): Promise<boolean> => {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    // Only ENOENT means "absent"; every other failure (permissions, ...) is
+    // REAL and must surface - masking it as a skip would lie to the caller.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
+  }
+}
+
+const readBytesDefault = (path: string) => readFile(path)
+const writeFileDefault = (path: string, bytes: Buffer) => writeFile(path, bytes)
+const renameDefault = (from: string, to: string) => rename(from, to)
+const removeDefault = (path: string) => rm(path, { force: true })
+
+/** The temp file lives IN the target's directory (same volume - the rename stays atomic). */
+const tempTargetPath = (target: string) =>
+  join(dirname(target), `.${basename(target)}.copy-${randomBytes(6).toString("hex")}.tmp`)
+
+/**
+ * The one-time copy of the vibe CLI's ORIGINAL store into a new account's
+ * own store (the plugin's `--copy-login` convenience): the source is opened
+ * READ-ONLY - it is never written, moved, or deleted, and it stays the vibe
+ * CLI's own estate - and the target is written ATOMICALLY: the bytes land in
+ * a temp file inside the target's directory and are renamed onto the target,
+ * so a failure leaves no partial target and no leftover temp file. An
+ * existing target is never overwritten (idempotent by construction: the skip
+ * happens before the source is even read), and an absent source skips the
+ * copy so the sign-in starts fresh. Any fs failure throws with the REAL
+ * cause after the cleanup. No caller is wired yet: the plugin's `--copy-login`
+ * flag branch is the intended production call site.
+ */
+export async function copyOriginalStoreOnce(target: string, deps: CopyDeps = {}): Promise<CopyResult> {
+  // The module test seam (_setCopyDeps) overrides per key when set;
+  // `undefined` restores production entirely (the _setLoginDeps pattern).
+  const effective: CopyDeps = { ...deps, ...copyOverrideDeps }
+  const source = effective.sourcePath?.() ?? originalStorePath()
+  const exists = effective.exists ?? existsDefault
+  const read = effective.read ?? readBytesDefault
+  const write = effective.write ?? writeFileDefault
+  const renameTo = effective.rename ?? renameDefault
+  const remove = effective.remove ?? removeDefault
+  // An existing target is claimed: skip BEFORE the source is even read.
+  if (await exists(target)) return { status: "skipped-target-exists" }
+  if (!(await exists(source))) return { status: "skipped-source-absent" }
+  const bytes = await read(source)
+  const temp = tempTargetPath(target)
+  try {
+    await write(temp, bytes)
+    await renameTo(temp, target)
+  } catch (error) {
+    // The atomicity cleanup: no partial temp file survives a failed copy.
+    // Best-effort - the REAL cause is the failure thrown below.
+    await remove(temp).catch(() => {})
+    throw error
+  }
+  return { status: "copied" }
+}
+
 // Test seam (the _set* pattern): substitute the login's launch/read/time so
 // the guided command flow is testable offline. `undefined` restores production.
 let overrideDeps: LoginDeps | undefined
 export function _setLoginDeps(deps: LoginDeps | undefined) {
   overrideDeps = deps
+}
+
+// Test seam (the _set* pattern): substitute the copy's filesystem deps so the
+// one-time copy is testable offline - no test ever reads the real ~/.vibe
+// store. `undefined` restores production.
+let copyOverrideDeps: CopyDeps | undefined
+export function _setCopyDeps(deps: CopyDeps | undefined) {
+  copyOverrideDeps = deps
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -34,13 +34,23 @@ const baseline = () => {
   configureRuntime({ base: undefined })
 }
 
+// The all-named account fixture: environment(account) takes a REQUIRED
+// account, so every child-env pin runs against a real account's own store
+// (the old keyless "default" call is gone with the main concept).
+const envAccount = {
+  name: "Work",
+  id: "mistral-vibe-work",
+  namespace: "work",
+  credentials: "C:/x/file_keyring.work.json",
+}
+
 // The bridge must authenticate against the Vibe plan via the OIDC credential.
 // These tests pin the environment the plugin injects into every Python child,
 // independent of how the opencode server itself was launched (the 01:30 failure
 // was exactly a server whose own env lacked the OIDC variables).
 
-test("environment() injects the OIDC/keyring variables the bridge needs", () => {
-  const env = JSON.parse(environment())
+test("environment(account) injects the OIDC/keyring variables the bridge needs", () => {
+  const env = JSON.parse(environment(envAccount))
   assert.equal(env.VIBE_CLI_OIDC_ENABLED, "1")
   assert.equal(env.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring")
   // The file-keyring backend SHIPS WITH the plugin: PYTHONPATH points at
@@ -55,8 +65,8 @@ test("environment() injects the OIDC/keyring variables the bridge needs", () => 
   assert.ok(existsSync(join(pluginSrc, "vibe_file_keyring.py")), "the backend must ship in the plugin's src")
 })
 
-test("environment() puts the plugin's own src FIRST on PYTHONPATH (the shipped backend wins)", () => {
-  const env = JSON.parse(environment())
+test("environment(account) puts the plugin's own src FIRST on PYTHONPATH (the shipped backend wins)", () => {
+  const env = JSON.parse(environment(envAccount))
   const entries = env.PYTHONPATH.split(delimiter)
   const pluginSrc = fileURLToPath(new URL("../src/", import.meta.url))
   const ourIndex = entries.findIndex((path) => samePath(path, pluginSrc))
@@ -70,22 +80,22 @@ test("environment() puts the plugin's own src FIRST on PYTHONPATH (the shipped b
   }
 })
 
-test("environment() forces UTF-8 for Python children", () => {
-  const env = JSON.parse(environment())
+test("environment(account) forces UTF-8 for Python children", () => {
+  const env = JSON.parse(environment(envAccount))
   assert.equal(env.PYTHONUTF8, "1")
   assert.equal(env.PYTHONIOENCODING, "utf-8")
   assert.equal(env.PYTHONLEGACYWINDOWSSTDIO, "0")
 })
 
-test("environment() is stable across calls (warm workers must stay reusable)", () => {
-  assert.equal(environment(), environment())
+test("environment(account) is stable across calls (warm workers must stay reusable)", () => {
+  assert.equal(environment(envAccount), environment(envAccount))
 })
 
-test("environment() forces the OIDC flag even when the server env disables it", () => {
+test("environment(account) forces the OIDC flag even when the server env disables it", () => {
   const previous = process.env.VIBE_CLI_OIDC_ENABLED
   process.env.VIBE_CLI_OIDC_ENABLED = "0"
   try {
-    const env = JSON.parse(environment())
+    const env = JSON.parse(environment(envAccount))
     assert.equal(env.VIBE_CLI_OIDC_ENABLED, "1")
   } finally {
     if (previous === undefined) delete process.env.VIBE_CLI_OIDC_ENABLED
@@ -93,11 +103,11 @@ test("environment() forces the OIDC flag even when the server env disables it", 
   }
 })
 
-test("environment() preserves unrelated inherited env", () => {
+test("environment(account) preserves unrelated inherited env", () => {
   const previous = process.env.SOME_PLUGIN_TEST_VAR
   process.env.SOME_PLUGIN_TEST_VAR = "keepme"
   try {
-    const env = JSON.parse(environment())
+    const env = JSON.parse(environment(envAccount))
     assert.equal(env.SOME_PLUGIN_TEST_VAR, "keepme")
   } finally {
     if (previous === undefined) delete process.env.SOME_PLUGIN_TEST_VAR
@@ -135,16 +145,14 @@ test("resolvePython() uses the plugin-managed runtime when it exists", async () 
     assert.equal(await resolvePython(), join(dir, binDir, exeName))
     // The hint is the plugin's accounts login command: it never names the
     // vibe binary, even when the managed runtime exists (the D3 hint contract).
-    const [defaultAccount] = resolveConfig({}).accounts
-    assert.equal(vibeLoginHint(defaultAccount), "/opencode-mistral-vibe:accounts login Mistral Vibe")
-    // MERGE SEMANTICS: a named-only accounts list resolves with the default
-    // main account PREPENDED, so the named account is found by name, not by
-    // position.
-    const merged = resolveConfig({ accounts: [{ name: "Work" }] }).accounts
-    assert.equal(merged.length, 2, "the named-only list merges the default main account in")
-    assert.equal(merged[0].main, true, "the default main account is prepended first")
-    const namedAccount = merged.find((account) => account.name === "Work")
-    assert.equal(vibeLoginHint(namedAccount), "/opencode-mistral-vibe:accounts login Work")
+    // ALL-NAMED: no default account exists and nothing is ever prepended -
+    // an accounts list resolves to exactly its entries, so the hint contract
+    // is pinned on a configured named account, and with zero accounts there
+    // is no account to hint for at all.
+    assert.equal(resolveConfig({}).accounts.length, 0, "zero configured accounts, no hidden default")
+    const resolved = resolveConfig({ accounts: [{ name: "Work" }] }).accounts
+    assert.equal(resolved.length, 1, "the list resolves to exactly its entries - nothing is prepended")
+    assert.equal(vibeLoginHint(resolved[0]), "/opencode-mistral-vibe:accounts login Work")
   } finally {
     baseline()
     rmSync(root, { recursive: true, force: true })
@@ -237,15 +245,47 @@ test("python() keeps scanning PATH for the extensionless vibe on posix", async (
 
 // --- per-account env (multi-account T3) ---
 
-test("environment() injects the account credential store only for named accounts", () => {
-  const base = JSON.parse(environment())
-  assert.equal(base.VIBE_FILE_KEYRING_PATH, undefined, "no account = zero delta, the original store")
-  const named = JSON.parse(
-    environment({ name: "Work", id: "mistral-vibe-work", main: false, credentials: "C:/x/file_keyring.work.json" }),
+test("environment(account) always sets the account's own credential store (every account is named)", () => {
+  const work = JSON.parse(
+    environment({
+      name: "Work",
+      id: "mistral-vibe-work",
+      namespace: "work",
+      credentials: "C:/x/file_keyring.work.json",
+    }),
   )
-  assert.equal(named.VIBE_FILE_KEYRING_PATH, "C:/x/file_keyring.work.json")
-  assert.equal(named.VIBE_CLI_OIDC_ENABLED, "1", "the rest of the child env is untouched")
-  assert.equal(named.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring")
-  const main = JSON.parse(environment({ name: "Mistral Vibe", id: "mistral-vibe", main: true, credentials: undefined }))
-  assert.equal(main.VIBE_FILE_KEYRING_PATH, undefined, "the main account uses the ORIGINAL store - no env override")
+  assert.equal(work.VIBE_FILE_KEYRING_PATH, "C:/x/file_keyring.work.json")
+  assert.equal(work.VIBE_CLI_OIDC_ENABLED, "1", "the rest of the child env is untouched")
+  assert.equal(work.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring")
+  const personal = JSON.parse(
+    environment({
+      name: "Personal",
+      id: "mistral-vibe-personal",
+      namespace: "personal",
+      credentials: "C:/x/file_keyring.personal.json",
+    }),
+  )
+  assert.equal(
+    personal.VIBE_FILE_KEYRING_PATH,
+    "C:/x/file_keyring.personal.json",
+    "EVERY account gets its own store override - there is no no-override branch",
+  )
+})
+
+test("process.ts keys every pool and observation site by a real account id (source guard: no default)", () => {
+  const source = readFileSync(fileURLToPath(new URL("../src/process.ts", import.meta.url)), "utf8")
+  assert.doesNotMatch(
+    source,
+    /\?\?\s*"default"/,
+    'the "default" key is gone: accountKey is account.id and the 429/402/cache observations carry the account\'s real id',
+  )
+})
+
+test("process.ts environment() sets VIBE_FILE_KEYRING_PATH unconditionally (source guard)", () => {
+  const source = readFileSync(fileURLToPath(new URL("../src/process.ts", import.meta.url)), "utf8")
+  assert.doesNotMatch(
+    source,
+    /account\?\.credentials/,
+    "the credentials-undefined conditional and its no-override comment are gone: the assignment is unconditional",
+  )
 })

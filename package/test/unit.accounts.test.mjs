@@ -1,9 +1,12 @@
 ﻿import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readFile, writeFile } from "node:fs/promises"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
+import { dirname, join } from "node:path"
+import { tmpdir } from "node:os"
 import { resolveConfig } from "../src/config.ts"
 import { _setLoginDeps, _setSpawn, onboardLogin, oidcLoginDriver } from "../src/accounts.ts"
 
@@ -24,7 +27,7 @@ import { _setLoginDeps, _setSpawn, onboardLogin, oidcLoginDriver } from "../src/
 const namedAccount = {
   name: "Work",
   id: "mistral-vibe-work",
-  main: false,
+  namespace: "work",
   credentials: "C:/x/file_keyring.work.json",
 }
 
@@ -106,48 +109,349 @@ test("launchDefault spawns the INTERPRETER with the shipped driver, piped output
   assert.equal(reads(), 2, "the store is read before the launch and polled after it")
 })
 
-test("onboardLogin for the main account writes to the ORIGINAL store (no VIBE_FILE_KEYRING_PATH)", async () => {
-  const main = { name: "Mistral Vibe", id: "mistral-vibe", main: true, credentials: undefined }
+test("onboardLogin targets ONLY the account's own store: the env override and the store poll agree", async () => {
   const child = fakeChild()
   const spawns = []
-  let reads = 0
-  _setSpawn((command, args, options) => {
-    spawns.push({ command, args, options })
-    setImmediate(() => child.exit(0, "STATUS: completed\n"))
-    return child
-  })
-  const result = await onboardLogin(main, {
-    pollMs: 1,
-    timeoutMs: 60,
-    loginArgv: () => [INTERPRETER, DRIVER],
-    read: async () => (reads++ === 0 ? "EXISTING" : "NEW-LOGIN"),
-  })
-  assert.equal(result.status, "completed")
-  assert.equal(spawns[0].options.env.VIBE_FILE_KEYRING_PATH, undefined, "the main account logs into the default store")
-  assert.equal(
-    spawns[0].options.env.PYTHON_KEYRING_BACKEND,
-    "vibe_file_keyring.FileKeyring",
-    "the #841 fix applies to the main account too",
-  )
-})
-
-test("onboardLogin with no account also targets the original store", async () => {
-  const child = fakeChild()
-  const spawns = []
-  let reads = 0
+  const readPaths = []
   _setSpawn((command, args, options) => {
     spawns.push(options)
     setImmediate(() => child.exit(0, "STATUS: completed\n"))
     return child
   })
-  const result = await onboardLogin(undefined, {
+  const result = await onboardLogin(namedAccount, {
     pollMs: 1,
     timeoutMs: 60,
     loginArgv: () => [INTERPRETER, DRIVER],
-    read: async () => (reads++ === 0 ? "EXISTING" : "NEW-LOGIN"),
+    read: async (path) => {
+      readPaths.push(path)
+      return readPaths.length === 1 ? "EXISTING" : "NEW-LOGIN"
+    },
   })
   assert.equal(result.status, "completed")
-  assert.equal(spawns[0].env.VIBE_FILE_KEYRING_PATH, undefined)
+  assert.equal(
+    spawns[0].env.VIBE_FILE_KEYRING_PATH,
+    namedAccount.credentials,
+    "the login writes DIRECTLY to the account's own store",
+  )
+  for (const path of readPaths)
+    assert.equal(path, namedAccount.credentials, "every store poll reads the account's own store - never the original")
+})
+
+test("onboardLogin requires the account: no undefined call, no original-store fallback", async () => {
+  // The old code accepted onboardLogin(undefined) and fell back to
+  // originalStorePath(), logging into the vibe CLI's own store; the account
+  // is now REQUIRED and the original store is never in the flow.
+  const child = fakeChild()
+  let spawns = 0
+  let reads = 0
+  _setSpawn(() => {
+    spawns++
+    setImmediate(() => child.exit(0, "STATUS: completed\n"))
+    return child
+  })
+  await assert.rejects(
+    onboardLogin(undefined, {
+      pollMs: 1,
+      timeoutMs: 60,
+      loginArgv: () => [INTERPRETER, DRIVER],
+      read: async () => {
+        reads++
+        return "EXISTING"
+      },
+    }),
+    "the account is REQUIRED: the old optional call resolved against the original store",
+  )
+  assert.equal(spawns, 0, "nothing is launched without an account")
+  assert.equal(reads, 0, "the original store is never even read")
+})
+
+test("originalStorePath appears ONLY at its definition, in comments, and as the copy helper's default source", async () => {
+  // The reworked slice-2 guard (design section 4): the copy helper reads
+  // originalStorePath() as its default SOURCE - a read-only use, never a
+  // write target, never an environment()/onboardLogin() argument. Pinned at
+  // source level (the repo's established pattern): exactly one code
+  // occurrence is allowed in the whole src tree, and it must sit inside the
+  // copy helper's span as the default-source read.
+  const { originalStorePath } = await import("../src/accounts.ts")
+  assert.equal(typeof originalStorePath, "function", "the export survives (the copy helper's default source)")
+  const srcDir = fileURLToPath(new URL("../src/", import.meta.url))
+  const accountsSource = await readFile(new URL("../src/accounts.ts", import.meta.url), "utf8")
+  const helperStart = accountsSource.indexOf("export async function copyOriginalStoreOnce")
+  assert.ok(helperStart >= 0, "the copy helper exists in accounts.ts")
+  const helperEnd = accountsSource.indexOf("\n}", helperStart)
+  assert.ok(helperEnd > helperStart, "the copy helper's span is found")
+  const codeOccurrences = []
+  for (const entry of readdirSync(srcDir)) {
+    if (!entry.endsWith(".ts")) continue
+    const text = await readFile(new URL(`../src/${entry}`, import.meta.url), "utf8")
+    const lines = text.split("\n")
+    let lineStart = 0
+    lines.forEach((line, index) => {
+      const start = lineStart
+      lineStart += line.length + 1
+      if (!line.includes("originalStorePath")) return
+      const trimmed = line.trim()
+      const isDefinition = trimmed.startsWith("export const originalStorePath")
+      const isComment = trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")
+      if (isDefinition || isComment) return
+      codeOccurrences.push(`${entry}:${index + 1}`)
+      assert.equal(
+        entry,
+        "accounts.ts",
+        `${entry}:${index + 1} references originalStorePath outside accounts.ts - only the copy helper may read it`,
+      )
+      assert.ok(
+        start > helperStart && start < helperEnd,
+        `${entry}:${index + 1} sits outside the copy helper's span (no login fallback, no store write, no ` +
+          `environment()/onboardLogin argument): ${trimmed}`,
+      )
+      assert.doesNotMatch(
+        line,
+        /\b(environment|onboardLogin)\s*\(/,
+        `${entry}:${index + 1}: originalStorePath is never passed to environment or onboardLogin`,
+      )
+      assert.doesNotMatch(
+        line,
+        /\b(writeFile|writeFileSync|rename|rmSync|unlink|appendFile|truncate|chmod)\b/,
+        `${entry}:${index + 1}: originalStorePath is never a store-write argument (read-only default source)`,
+      )
+    })
+  }
+  assert.equal(
+    codeOccurrences.length,
+    1,
+    `exactly one code reference may exist - the copy helper's default source; found: ${JSON.stringify(codeOccurrences)}`,
+  )
+})
+
+// --- the optional copy (design section 4): copyOriginalStoreOnce ------------
+
+/**
+ * A fresh temp dir under <os.tmpdir()>/opencode (the approved scratch root):
+ * the copy tests' real-filesystem fixtures live there - never the real
+ * ~/.vibe stores, never the live opencode config.
+ */
+function tempCopyDir() {
+  const root = join(tmpdir(), "opencode")
+  mkdirSync(root, { recursive: true })
+  return mkdtempSync(join(root, "vibe-copy-"))
+}
+
+test("copyOriginalStoreOnce copies the source to the target and leaves the source byte-identical", async () => {
+  const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const source = join(dir, "file_keyring.json")
+    const bytes = Buffer.from('{"oidc":{"access_token":"ORIGINAL-TOKEN"}}', "utf8")
+    writeFileSync(source, bytes)
+    const before = readFileSync(source)
+    const target = join(dir, "file_keyring.work.json")
+    const result = await copyOriginalStoreOnce(target, { sourcePath: () => source })
+    assert.deepEqual(result, { status: "copied" })
+    assert.deepEqual(readFileSync(target), bytes, "the target's bytes equal the source's")
+    assert.equal(existsSync(source), true, "the source still exists - never moved or deleted")
+    assert.deepEqual(readFileSync(source), before, "the source is byte-unchanged (read-only)")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("copyOriginalStoreOnce never overwrites an existing target", async () => {
+  const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const source = join(dir, "file_keyring.json")
+    writeFileSync(source, "ORIGINAL")
+    const target = join(dir, "file_keyring.work.json")
+    const existing = Buffer.from('{"already":"claimed"}', "utf8")
+    writeFileSync(target, existing)
+    const before = readFileSync(target)
+    const result = await copyOriginalStoreOnce(target, { sourcePath: () => source })
+    assert.deepEqual(result, { status: "skipped-target-exists" })
+    assert.deepEqual(readFileSync(target), before, "the existing target is byte-untouched - no overwrite")
+    assert.deepEqual(readFileSync(source), Buffer.from("ORIGINAL"), "the source is untouched too")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("copyOriginalStoreOnce skips with no target created when the source is absent", async () => {
+  const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const target = join(dir, "file_keyring.work.json")
+    const result = await copyOriginalStoreOnce(target, { sourcePath: () => join(dir, "file_keyring.json") })
+    assert.deepEqual(result, { status: "skipped-source-absent" })
+    assert.equal(existsSync(target), false, "no target file was created")
+    assert.deepEqual(readdirSync(dir), [], "the directory holds nothing - not even a temp file")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the default source is originalStorePath(): the helper probes it and never reads a store without one", async () => {
+  // The default-source branch (originalStorePath()) must stay provable
+  // WITHOUT touching the real ~/.vibe store: the injected exists() answers
+  // "absent" for every path, so the default source is only ever probed,
+  // never stat'ed against the real disk and never read.
+  const { copyOriginalStoreOnce, originalStorePath } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const probed = []
+    const result = await copyOriginalStoreOnce(join(dir, "file_keyring.work.json"), {
+      exists: async (path) => {
+        probed.push(path)
+        return false
+      },
+      read: async (path) => {
+        probed.push(`read:${path}`)
+        return Buffer.from("SHOULD-NOT-BE-READ")
+      },
+    })
+    assert.deepEqual(result, { status: "skipped-source-absent" })
+    assert.ok(probed.includes(originalStorePath()), "the default source (originalStorePath) is the probed source")
+    assert.deepEqual(
+      probed.filter((path) => path !== originalStorePath()).length,
+      1,
+      "the target is the only other probed path - no other store is touched",
+    )
+    assert.deepEqual(
+      probed.filter((path) => String(path).startsWith("read:")),
+      [],
+      "an absent source is never read",
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("an fs failure mid-copy throws the REAL cause, cleans the temp file and leaves no partial target", async () => {
+  const { copyOriginalStoreOnce, _setCopyDeps } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const source = join(dir, "file_keyring.json")
+    writeFileSync(source, "ORIGINAL")
+    const target = join(dir, "file_keyring.work.json")
+    let tempPath
+    let tempWasInTargetDir = false
+    _setCopyDeps({
+      sourcePath: () => source,
+      write: async (path, bytes) => {
+        tempPath = path
+        tempWasInTargetDir = dirname(path) === dir
+        // A PARTIAL temp file really lands on disk before the failure.
+        await writeFile(path, bytes.subarray(0, 3))
+        throw new Error("EIO: i/o error, write")
+      },
+    })
+    await assert.rejects(
+      copyOriginalStoreOnce(target),
+      (error) => error.message.includes("EIO: i/o error, write"),
+      "the real fs cause surfaces - never a mask",
+    )
+    assert.equal(tempWasInTargetDir, true, "the temp file is written in the TARGET's directory (atomic rename scope)")
+    assert.equal(existsSync(target), false, "no partial target file remains")
+    assert.equal(existsSync(tempPath), false, "the temp file was cleaned up after the failure")
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => /\.copy-.*\.tmp$/.test(name)),
+      [],
+      "no leftover temp files matching the temp pattern",
+    )
+    assert.deepEqual(readFileSync(source), Buffer.from("ORIGINAL"), "the failed copy never touched the source")
+  } finally {
+    _setCopyDeps(undefined)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("copyOriginalStoreOnce is idempotent: a second call after copied skips on the existing target", async () => {
+  const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
+  const dir = tempCopyDir()
+  try {
+    const source = join(dir, "file_keyring.json")
+    writeFileSync(source, "ORIGINAL")
+    const target = join(dir, "file_keyring.work.json")
+    const first = await copyOriginalStoreOnce(target, { sourcePath: () => source })
+    assert.deepEqual(first, { status: "copied" })
+    const copied = readFileSync(target)
+    const second = await copyOriginalStoreOnce(target, { sourcePath: () => source })
+    assert.deepEqual(second, { status: "skipped-target-exists" }, "the second call skips on the existing target")
+    assert.deepEqual(readFileSync(target), copied, "the target is byte-untouched by the second call")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the seam: _setCopyDeps substitutes the fs deps and _setCopyDeps(undefined) restores production", async () => {
+  const { copyOriginalStoreOnce, _setCopyDeps } = await import("../src/accounts.ts")
+  const files = new Map()
+  const calls = []
+  const sourcePath = "C:/fake/original/file_keyring.json"
+  const targetPath = "C:/fake/work/file_keyring.work.json"
+  files.set(sourcePath, Buffer.from("FAKE-ORIGINAL"))
+  _setCopyDeps({
+    sourcePath: () => sourcePath,
+    exists: async (path) => files.has(path),
+    read: async (path) => {
+      calls.push(["read", path])
+      return files.get(path)
+    },
+    write: async (path, bytes) => {
+      calls.push(["write", path])
+      files.set(path, bytes)
+    },
+    rename: async (from, to) => {
+      calls.push(["rename", from, to])
+      files.set(to, files.get(from))
+      files.delete(from)
+    },
+    remove: async (path) => {
+      calls.push(["remove", path])
+      files.delete(path)
+    },
+  })
+  try {
+    const result = await copyOriginalStoreOnce(targetPath)
+    assert.deepEqual(result, { status: "copied" }, "the substituted deps performed the copy")
+    assert.deepEqual(files.get(targetPath), Buffer.from("FAKE-ORIGINAL"), "the fake fs received the source's bytes")
+    assert.deepEqual(
+      calls.map(([op]) => op),
+      ["read", "write", "rename"],
+      "the flow reads the source, writes the temp file, renames it onto the target - no remove on success",
+    )
+    assert.equal(
+      calls.some(([op, path]) => op !== "read" && path === sourcePath),
+      false,
+      "the source is only ever read - never written, renamed, or removed",
+    )
+  } finally {
+    _setCopyDeps(undefined)
+  }
+  // The restore: with the seam cleared, the production fs runs again.
+  const dir = tempCopyDir()
+  try {
+    const source = join(dir, "file_keyring.json")
+    writeFileSync(source, "REAL-BYTES")
+    const target = join(dir, "file_keyring.work.json")
+    const restored = await copyOriginalStoreOnce(target, { sourcePath: () => source })
+    assert.deepEqual(restored, { status: "copied" }, "_setCopyDeps(undefined) restored the production fs")
+    assert.equal(readFileSync(target, "utf8"), "REAL-BYTES")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a probe error that is not absence propagates as the real cause - never masked as a skip", async () => {
+  // existsDefault's non-ENOENT arm: a stat failure that does NOT mean
+  // "absent" (a permissions error, an invalid path) must surface, never be
+  // reported as skipped-source-absent. A null-byte path is the portable
+  // stand-in for such an error - Node rejects it synchronously.
+  const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
+  await assert.rejects(
+    copyOriginalStoreOnce(join(tmpdir(), "opencode", "vibe-copy-bad", "bad\u0000path.json")),
+    (error) => error.code !== "ENOENT" && /invalid|ERR_/.test(`${error.code} ${error.message}`),
+    "a non-ENOENT probe error surfaces with its real code - never a silent skip",
+  )
 })
 
 test("the AUTH_URL line is captured the moment the driver reports it and relayed", async () => {

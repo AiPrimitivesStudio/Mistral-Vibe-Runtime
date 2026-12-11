@@ -46,6 +46,7 @@ test("the barrel re-exports every module's public surface", () => {
     "originalStorePath",
     "oidcLoginDriver",
     "onboardLogin",
+    "copyOriginalStoreOnce",
     // runtime (its configure seam disambiguated)
     "REQUIRED_VIBE_VERSION",
     "runtimeBase",
