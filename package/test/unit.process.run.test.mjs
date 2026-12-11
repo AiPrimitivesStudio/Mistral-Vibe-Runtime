@@ -11,7 +11,7 @@ import { APICallError } from "@ai-sdk/provider"
 // scripted fake bridge so the whole spawn/parse/kill machinery is exercised.
 process.env.FAKE_BRIDGE_WARM_PID_FILE = join(tmpdir(), `fake-bridge-warm-${process.pid}.pid`)
 
-const { vibePython } = await import("./helpers.mjs")
+const { vibePython, rmTree } = await import("./helpers.mjs")
 const { resolveConfig } = await import("../src/config.ts")
 const { autoState, recordBudget, resetAutoState } = await import("../src/auto.ts")
 
@@ -65,9 +65,12 @@ let tempDirs = []
 beforeEach(() => {
   tempDirs.push(mkdtempSync(join(tmpdir(), "vibe-test-")))
 })
-afterEach(() => {
+afterEach(async () => {
   shutdown()
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  // shutdown()'s kills are fire-and-forget (the killed standbys release their
+  // handles asynchronously), so the temp-tree removal must retry the transient
+  // Windows teardown locks instead of racing them - the CI flake this fixes.
+  for (const dir of tempDirs.splice(0)) await rmTree(dir)
 })
 
 test("run() resolves a catalog event and exposes it to the caller", async () => {
@@ -395,18 +398,11 @@ test("run() settles on an abort while the interpreter is still resolving (no chi
     await assert.rejects(settled, (error) => error === reason, "the run rejects with the signal's REAL abort reason")
   } finally {
     // Release the stalled probe, then wait for its interpreter to exit: on
-    // Windows the running copy in the temp dir is locked, and the shared
-    // afterEach would fail removing the temp dir otherwise.
+    // Windows the running copy in the temp dir is locked (its image), and the
+    // shared afterEach would fail removing the temp dir otherwise. rmTree's
+    // bounded EBUSY/EPERM retry removes it only once the interpreter exits.
     rmSync(marker, { force: true })
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline) {
-      try {
-        rmSync(join(dir, exeName), { force: true })
-        break
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 50))
-      }
-    }
+    await rmTree(join(dir, exeName))
     if (previousPath === undefined) delete process.env.PYTHONPATH
     else process.env.PYTHONPATH = previousPath
     if (previousMarker === undefined) delete process.env.VIBE_TEST_STALL_MARKER
