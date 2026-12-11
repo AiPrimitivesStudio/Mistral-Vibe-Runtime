@@ -20,7 +20,16 @@ test("diagnose the remote chain (surfaces the REAL cause from this machine)", as
   // homedir(), never process.env.USERPROFILE (Windows-only; that collapsed
   // to a relative path and ENOENT on the Linux runner - see bridge.accounts).
   copyFileSync(join(homedir(), ".vibe", "file_keyring.json"), store)
-  const env = { ...JSON.parse(environment()), VIBE_FILE_KEYRING_PATH: store }
+  // All-named: environment() needs an account; its credential store is
+  // overridden right below with the copied fresh store, so the fixture only
+  // has to carry the full Account shape with a plausible path.
+  const diagnoseAccount = {
+    name: "Diagnose",
+    id: "mistral-vibe-diagnose",
+    namespace: "diagnose",
+    credentials: join(homedir(), ".vibe", "file_keyring.json"),
+  }
+  const env = { ...JSON.parse(environment(diagnoseAccount)), VIBE_FILE_KEYRING_PATH: store }
   try {
     const started = Date.now()
     const probe = await runBridge({ type: "probe" }, { env, timeoutMs: 120_000 })

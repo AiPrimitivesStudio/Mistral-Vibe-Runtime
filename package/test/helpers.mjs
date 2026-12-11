@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -97,4 +97,34 @@ export async function poll(fn, { timeoutMs = 90_000, intervalMs = 2000, label = 
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// The Windows teardown locks: a killed child releases its file handles
+// asynchronously after child.kill() returns (TerminateProcess is not
+// instantaneous), and Defender/AV briefly holds scan handles on freshly
+// written files. An rmSync racing either fails with these codes on
+// windows-latest while passing on a dev machine, so the cleanup paths that
+// follow a spawn/kill must retry them, bounded.
+const TRANSIENT_RM_CODES = ["EBUSY", "EPERM", "ENOTEMPTY"]
+
+/**
+ * Remove a file or directory tree, retrying Windows' transient teardown locks
+ * (EBUSY/EPERM/ENOTEMPTY) with a capped backoff until the bound is reached.
+ * Any other error propagates immediately; a persistent lock rethrows the last
+ * error once the bound expires.
+ */
+export async function rmTree(path, { timeoutMs = 10_000, firstDelayMs = 25, maxDelayMs = 250, rm = rmSync } = {}) {
+  const deadline = Date.now() + timeoutMs
+  let delay = firstDelayMs
+  for (;;) {
+    try {
+      rm(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (!TRANSIENT_RM_CODES.includes(error?.code)) throw error
+      if (Date.now() >= deadline) throw error
+      await sleep(delay)
+      delay = Math.min(delay * 2, maxDelayMs)
+    }
+  }
 }

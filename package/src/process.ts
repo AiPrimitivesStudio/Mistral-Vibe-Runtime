@@ -112,13 +112,13 @@ const MAX_PROTOCOL_LINE_BYTES = 32 * 1024 * 1024
 type Worker = ChildProcessByStdio<Writable, Readable, null>
 type WarmWorker = { child: Worker; executable: string; env: string; timer: ReturnType<typeof setTimeout> }
 const warm = new Map<string, WarmWorker>()
-const accountKey = (account?: Account) => account?.id ?? "default"
+const accountKey = (account: Account) => account.id
 
 // A warm worker keeps the environment it was started with, so it is only reused while that is unchanged.
 // UTF-8 is forced for Python children: without this, Windows relays env/stdin through the
 // console codepage and non-ASCII text in requests becomes lone surrogates, which later crash
 // the bridge with UnicodeEncodeError and surface to users as "Mistral Vibe bridge failed (SDKError)".
-export const environment = (account?: Account) => {
+export const environment = (account: Account) => {
   // OIDC plan billing: the bridge must resolve MISTRAL_API_KEY to the Vibe OIDC
   // credential, not a raw API key. These vars point Python at the file-based
   // keyring that stores the OIDC session (Windows Credential Manager rejects
@@ -139,10 +139,10 @@ export const environment = (account?: Account) => {
     PYTHON_KEYRING_BACKEND: process.env.PYTHON_KEYRING_BACKEND ?? "vibe_file_keyring.FileKeyring",
     PYTHONPATH: [backendDir, process.env.PYTHONPATH].filter(Boolean).join(delimiter),
   }
-  // Multi-account: a named account's credential store is its own file
-  // (VIBE_FILE_KEYRING_PATH - the FileKeyring backend's switch). The
-  // main/default account gets NO override: the original ~/.vibe store.
-  if (account?.credentials !== undefined) env.VIBE_FILE_KEYRING_PATH = account.credentials
+  // Multi-account (uniform, all-named): EVERY account runs against its own
+  // credential store (VIBE_FILE_KEYRING_PATH - the FileKeyring backend's
+  // switch); there is no default account, so the override is unconditional.
+  env.VIBE_FILE_KEYRING_PATH = account.credentials
   return JSON.stringify(env)
 }
 
@@ -163,7 +163,7 @@ function discard(key?: string) {
   warm.delete(key)
 }
 
-function prewarm(executable: string, account?: Account) {
+function prewarm(executable: string, account: Account) {
   const key = accountKey(account)
   if (!settings.config.prewarm || warm.has(key)) return
   try {
@@ -189,7 +189,7 @@ function prewarm(executable: string, account?: Account) {
 }
 
 // Only model requests are worth a standby worker; a catalog probe alone is not.
-function acquire(executable: string, standby: boolean, account?: Account): Worker {
+function acquire(executable: string, standby: boolean, account: Account): Worker {
   const key = accountKey(account)
   const entry = warm.get(key)
   const env = environment(account)
@@ -280,7 +280,15 @@ export function vibeLoginHint(account: Account): string {
   return `/opencode-mistral-vibe:accounts login ${account.name}`
 }
 
-export async function run(request: object, emit: (event: Event) => void, signal: AbortSignal, account?: Account) {
+export async function run(request: object, emit: (event: Event) => void, signal: AbortSignal, account: Account) {
+  // All-named accounts: the main/default account is gone, so a keyless call has
+  // no credential store to run against and would key the warm pool and the
+  // observations as "default". It fails here, loudly and naming the migration,
+  // instead of dying as a raw TypeError deep in the worker pool.
+  if (!account)
+    throw new Error(
+      "run() requires a named account. The main/default account is gone: every bridge run carries its account's own credential store.",
+    )
   signal.throwIfAborted()
   // THE UNCONDITIONAL ABORT (connect-startup hardening): the whole run races
   // the abort signal, so an abort that lands while no child exists - during
@@ -372,13 +380,13 @@ export async function run(request: object, emit: (event: Event) => void, signal:
               // 429 observation: the account that served the call records its
               // retry-after-aware cooldown (auto.ts) so auto selection can
               // steer away - keyed exactly like the warm pool's accountKey.
-              if (event.status === 429) noteRateLimit(account?.id ?? "default", event.headers)
+              if (event.status === 429) noteRateLimit(account.id, event.headers)
               // 402 observation: every completion on this bridge is plan-billed,
               // so a 402 is that account's Vibe plan budget exhausted right now.
               // Record it (auto.ts) so the next auto selection steers to a funded
               // account immediately instead of re-hitting the same 402 on stale
               // budget data; the real error still surfaces to the user unmasked.
-              else if (event.status === 402) noteBudgetExhausted(account?.id ?? "default")
+              else if (event.status === 402) noteBudgetExhausted(account.id)
               throw event.status === undefined
                 ? new Error(event.message)
                 : new APICallError({
@@ -396,7 +404,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
               // cache resets are identifiable from the logs. Never a selection
               // input, never a behavior change.
               observeCacheHit(
-                account?.id ?? "default",
+                account.id,
                 String((request as { model?: unknown }).model ?? "unknown"),
                 event.usage.input_tokens,
                 event.usage.cached_input_tokens,
