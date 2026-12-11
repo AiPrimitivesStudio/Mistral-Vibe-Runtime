@@ -138,8 +138,14 @@ test("run() without an account rejects: the account is REQUIRED, no default key 
   // No bridge may ever spawn for a keyless call: the old code ran the bridge
   // under the "default" key and recorded its cooldown there.
   rmSync(pidFile, { force: true })
+  // The message is asserted, not just the rejection: a raw TypeError from
+  // destructuring the missing account hid this contract once already.
   await assert.rejects(
     run(generate("bridge-error-headers"), collect().emit, new AbortController().signal),
+    (error) =>
+      error instanceof Error &&
+      error.message ===
+        "run() requires a named account. The main/default account is gone: every bridge run carries its account's own credential store.",
     "the keyless run is the missing-account programming error, never a default account",
   )
   assert.equal(existsSync(pidFile), false, "no bridge was ever spawned for a keyless run")
@@ -311,7 +317,7 @@ test("run() rejects a fully silent bridge with a retryable APICallError 408", as
   try {
     const events = []
     await assert.rejects(
-      run(generate("hang-silent"), (event) => events.push(event), new AbortController().signal),
+      run(generate("hang-silent"), (event) => events.push(event), new AbortController().signal, accountA),
       (error) =>
         APICallError.isInstance(error) &&
         error.statusCode === 408 &&
@@ -331,7 +337,7 @@ test("run() keeps a partial-stream idle failure a plain non-retryable Error (the
   try {
     const events = []
     await assert.rejects(
-      run(generate("hang"), (event) => events.push(event), new AbortController().signal),
+      run(generate("hang"), (event) => events.push(event), new AbortController().signal, accountA),
       (error) =>
         /produced no protocol event for 0\.15s/.test(error.message) &&
         error.message.includes("opencode-mistral-vibe-errors.log") &&
@@ -349,7 +355,7 @@ test("run() keeps a slow but live stream alive: the idle bound resets on every e
   _setRequestIdleTimeoutMs(150)
   try {
     const events = []
-    await run(generate("slow-stream"), (event) => events.push(event), new AbortController().signal)
+    await run(generate("slow-stream"), (event) => events.push(event), new AbortController().signal, accountA)
     assert.ok(events.length >= 3, "every streamed event arrived despite the gaps under the idle bound")
   } finally {
     _setRequestIdleTimeoutMs(undefined)

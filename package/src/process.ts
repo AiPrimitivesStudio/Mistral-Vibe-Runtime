@@ -281,6 +281,14 @@ export function vibeLoginHint(account: Account): string {
 }
 
 export async function run(request: object, emit: (event: Event) => void, signal: AbortSignal, account: Account) {
+  // All-named accounts: the main/default account is gone, so a keyless call has
+  // no credential store to run against and would key the warm pool and the
+  // observations as "default". It fails here, loudly and naming the migration,
+  // instead of dying as a raw TypeError deep in the worker pool.
+  if (!account)
+    throw new Error(
+      "run() requires a named account. The main/default account is gone: every bridge run carries its account's own credential store.",
+    )
   signal.throwIfAborted()
   // THE UNCONDITIONAL ABORT (connect-startup hardening): the whole run races
   // the abort signal, so an abort that lands while no child exists - during
