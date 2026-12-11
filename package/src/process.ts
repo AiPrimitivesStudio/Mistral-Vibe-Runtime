@@ -85,6 +85,21 @@ export async function python() {
 // A prewarmed worker keeps the environment it was started with; set the
 // 'prewarm' option to false to go back to one cold Python process per request.
 const WARM_IDLE_MS = 10 * 60 * 1000
+
+// THE REQUEST IDLE BOUND: a live-but-silent bridge worker settles no promise
+// on its own (no stdout data, no close, no abort), so OpenCode's session
+// spinner would hang forever. The bound resets on EVERY protocol event - a
+// healthy stream, however slow, is never touched - and total silence for this
+// long kills the worker and rejects with the real cause, so a retry starts
+// fresh instead of waiting on a wedge.
+const REQUEST_IDLE_TIMEOUT_MS = 300_000
+let requestIdleTimeoutMs = REQUEST_IDLE_TIMEOUT_MS
+
+/** Test seam: substitute the idle bound (undefined restores the default). */
+export function _setRequestIdleTimeoutMs(ms: number | undefined) {
+  requestIdleTimeoutMs = ms === undefined ? REQUEST_IDLE_TIMEOUT_MS : ms
+}
+
 // Protocol guard: a single NDJSON line larger than this is not a real bridge
 // event (runaway output, memory corruption) and must fail loudly, not be read.
 const MAX_PROTOCOL_LINE_BYTES = 32 * 1024 * 1024
@@ -288,7 +303,40 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     const decoder = new StringDecoder("utf8")
     let terminal = false
     let failure: Error | undefined
+    // Events the consumer actually received: 0 means nothing streamed (a
+    // retry cannot duplicate content), >= 1 means a partial stream.
+    let emitted = 0
     const stop = () => child.kill("SIGKILL")
+    // The idle bound: armed once the request is written, reset by every
+    // stdout chunk, and the ONLY backstop for a live-but-silent worker.
+    let idle: NodeJS.Timeout | undefined
+    const armIdle = () => {
+      clearTimeout(idle)
+      idle = setTimeout(() => {
+        const message =
+          `Mistral Vibe produced no protocol event for ${requestIdleTimeoutMs / 1000}s - ` +
+          "the bridge worker was killed so a retry starts fresh; if this keeps happening, " +
+          "check the plugin's diagnostics log at ~/.vibe/opencode-mistral-vibe-errors.log"
+        // Zero events = nothing streamed, so a retry cannot duplicate content
+        // and the retryable 408 lets OpenCode's own AI-SDK retry re-issue the
+        // request on a fresh worker; any emitted event = partial stream,
+        // where a retry would duplicate streamed content, so the plain Error
+        // surfaces immediately with no retry.
+        failure =
+          emitted === 0
+            ? new APICallError({
+                message,
+                url: "https://api.mistral.ai",
+                requestBodyValues: undefined,
+                statusCode: 408,
+                responseHeaders: {},
+                isRetryable: true,
+              })
+            : new Error(message)
+        stop()
+      }, requestIdleTimeoutMs)
+      idle.unref?.()
+    }
     const complete = new Promise<void>((resolve, reject) => {
       child.on("error", (error) => {
         // Keep the real cause (ENOENT, EACCES, the path) next to the hint.
@@ -300,6 +348,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
       })
       child.stdin.on("error", () => {}) // Process exit/abort is reported by close.
       child.stdout.on("data", (data: Buffer) => {
+        armIdle()
         buffer += decoder.write(data)
         if (buffer.length > MAX_PROTOCOL_LINE_BYTES) {
           failure = new Error("Mistral Vibe returned an oversized protocol message")
@@ -354,6 +403,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                 event.usage.output_tokens,
               )
             terminal = event.type === "catalog" || event.type === "result" || event.type === "budget"
+            emitted += 1
             emit(event)
           } catch (error) {
             // Schema errors may include response values; do not expose them.
@@ -374,6 +424,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
         }
       })
       child.once("close", (code) => {
+        clearTimeout(idle)
         signal.removeEventListener("abort", stop)
         if (signal.aborted) return reject(signal.reason)
         if (failure) return reject(failure)
@@ -385,6 +436,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     signal.addEventListener("abort", stop, { once: true })
     if (signal.aborted) stop()
     child.stdin.end(JSON.stringify(request) + "\n")
+    armIdle()
     // The race makes the timeout (and any abort) unconditional; the child's
     // own abort handling (stop above) still kills it on the abort path.
     return await Promise.race([complete, aborted])
