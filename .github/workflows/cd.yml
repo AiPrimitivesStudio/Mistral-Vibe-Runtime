@@ -267,6 +267,20 @@ jobs:
         with:
           node-version: 24
 
+      # The publish job used to go straight from checkout to
+      # `npm publish`: prepack runs `npm run build`, which needs the
+      # devDependencies (the missing toolchain killed v3.0.0's publish
+      # with exit 127, "tsc: not found", and needed a manual workaround
+      # on v2.0.0). These two steps copy ci.yml's proven install and
+      # build so prepack has its toolchain on the fresh runner.
+      - name: Install dependencies
+        working-directory: package
+        run: npm install --no-audit --no-fund
+
+      - name: Build (the compiled dist artifact)
+        working-directory: package
+        run: npm run build
+
       - name: Publish the tagged version to npm
         working-directory: package
         run: |
