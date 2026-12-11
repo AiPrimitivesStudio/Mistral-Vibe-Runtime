@@ -53,6 +53,12 @@ def main():
     check("mentions VIBE_CLI_OIDC_ENABLED", "VIBE_CLI_OIDC_ENABLED" in message, message)
     check("mentions keyring backend", "keyring" in message.lower(), message)
     check("still actionable", "/opencode-mistral-vibe:accounts login <account>" in message, message)
+    # The retired docs anchor and the obsolete `vibe --setup` claim must not
+    # come back: the message points at the plugin's login documentation by
+    # its current anchor, and login is the accounts command's job.
+    check("the retired manual-login anchor is gone", "manual-login" not in message, message)
+    check("points at the login docs by their current anchor", "#logging-in" in message, message)
+    check("the obsolete bare-setup claim is gone", "cannot store" not in message, message)
 
     # 5. The crash path must emit the real error even when the diagnostics
     #    dump cannot be written, and the dump itself must be redacted.

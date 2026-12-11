@@ -14,9 +14,8 @@ import type { Account } from "./config.js"
 // without an interactive terminal (it exits instantly, the browser never
 // opens, and the launcher would blind-poll for 10 minutes - a never-mask
 // violation). The driver drives vibe's own headless OIDC service with the
-// environment the Windows OIDC keyring bug demands (mistralai/mistral-vibe#841:
-// the default Windows Credential Manager rejects the ~2KB OIDC token blob,
-// CredWrite WinError 1783 - a bare setup ALWAYS fails on Windows), and
+// file-keyring environment (the JSON-file backend stores the OIDC session and
+// is selected through PYTHON_KEYRING_BACKEND/PYTHONPATH), and
 // VIBE_FILE_KEYRING_PATH points the login DIRECTLY at the account's own
 // store. The tokens land in the account's own file; the original store is
 // never in the flow - no backup, no restore, never destructive by
@@ -26,7 +25,7 @@ import type { Account } from "./config.js"
 /** The vibe CLI's own original credential store: never a plugin account's target - the copy helper's default SOURCE. */
 export const originalStorePath = () => join(homedir(), ".vibe", "file_keyring.json")
 
-/** The file-keyring backend SHIPS WITH THE PLUGIN (src/vibe_file_keyring.py - the #841 fix). */
+/** The JSON-file keyring backend SHIPS WITH THE PLUGIN (src/vibe_file_keyring.py, a plain-file store). */
 const backendDir = () => dirname(fileURLToPath(import.meta.url))
 
 /** The headless OIDC sign-in driver SHIPS WITH THE PLUGIN (src/oidc_login.py, next to this module). */
@@ -182,7 +181,7 @@ const loginArgvDefault = async (): Promise<readonly string[]> => {
 
 /**
  * Run the guided login for the REQUIRED account: launch the shipped headless
- * OIDC driver with the file-keyring environment (the Windows bug #841 fix)
+ * OIDC driver with the file-keyring environment (the JSON-file backend)
  * and VIBE_FILE_KEYRING_PATH at the account's OWN store - the login writes
  * DIRECTLY into it, the original store is never in the flow - and wait for
  * the store to receive the new credential. The driver's exit is the sign-in's
@@ -208,8 +207,8 @@ export async function onboardLogin(account: Account, deps: LoginDeps = {}): Prom
 
   const before = await read(storePath)
 
-  // The Windows keyring fix (#841): the file backend must be selected and
-  // importable, or the OIDC save dies with WinError 1783. The bridge's own
+  // The file-keyring backend must be selected and importable, or the OIDC
+  // save cannot write the account's own store. The bridge's own
   // environment() builds the same trio; the login flow needs it too. The
   // UTF-8 IO pair matches the bridge's environment: the driver's output is
   // PIPED and read as UTF-8 - a real error tail must never garble through a

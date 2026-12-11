@@ -121,11 +121,11 @@ const accountKey = (account: Account) => account.id
 export const environment = (account: Account) => {
   // OIDC plan billing: the bridge must resolve MISTRAL_API_KEY to the Vibe OIDC
   // credential, not a raw API key. These vars point Python at the file-based
-  // keyring that stores the OIDC session (Windows Credential Manager rejects
-  // blobs > 1280 bytes). Injecting them here makes the bridge independent of
-  // how the opencode server itself was launched - a server env carrying
-  // VIBE_CLI_OIDC_ENABLED=0 must not silently switch children to raw API
-  // billing, so the flag is forced, not inherited.
+  // keyring that stores the OIDC session in the account's own store file.
+  // Injecting them here makes the bridge independent of how the opencode
+  // server itself was launched - a server env carrying VIBE_CLI_OIDC_ENABLED=0
+  // must not silently switch children to raw API billing, so the flag is
+  // forced, not inherited.
   // The keyring backend SHIPS WITH THE PLUGIN: PYTHONPATH points at this
   // module's own directory (src/vibe_file_keyring.py), never at a
   // hand-provisioned ~/.vibe/pylibs - fresh installs need zero setup.
