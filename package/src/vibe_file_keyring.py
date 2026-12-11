@@ -1,7 +1,8 @@
 """Minimal JSON-file keyring backend for python-keyring.
 
-Used because Windows Credential Manager rejects blobs > 1280 bytes
-(WinError 1783), which the OIDC token payload exceeds. Selected via
+Stores keyring entries in a plain JSON file, so a login can write the
+account's own credential store (VIBE_FILE_KEYRING_PATH) without depending
+on a platform keyring. Selected via
 PYTHON_KEYRING_BACKEND=vibe_file_keyring.FileKeyring with this file's
 directory on PYTHONPATH (the plugin's own src directory injects it).
 Path override: VIBE_FILE_KEYRING_PATH.
