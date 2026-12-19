@@ -223,6 +223,15 @@ elif scenario == "bridge-error-headers":
     )
 elif scenario == "bridge-error-no-status":
     send({"type": "error", "message": "no status in this failure"})
+elif scenario == "model-gone":
+    send(
+        {
+            "type": "error",
+            "status": 404,
+            "message": "Model ghost-model is not in Vibe's model catalog for this account - the catalog "
+            "was refreshed just now. Pick a current model from the model list; it refreshes automatically.",
+        }
+    )
 elif scenario == "unauthenticated-catalog":
     send(dict(CATALOG, source="local", models=[dict(CATALOG["models"][0], authenticated=False)]))
 elif scenario == "data-after-terminal":

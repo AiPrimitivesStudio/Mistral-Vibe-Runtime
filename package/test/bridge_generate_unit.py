@@ -80,6 +80,8 @@ def fake_module(name, **attrs):
 def install_fakes(holder):
     """Build the fake runtime, inject it into sys.modules and return the saved entries."""
     config = types.SimpleNamespace(
+        # The 3.1.x refresh-on-miss path re-fetches through a model copy.
+        model_copy=lambda **kwargs: config,
         # Deliberately NOT 120: proves the vibe config knob is no longer consulted.
         api_stream_idle_timeout=999,
         api_timeout=60,
@@ -121,10 +123,14 @@ def install_fakes(holder):
             model_dump=lambda **kwargs: {"finish_reason": "stop", "usage": {"input_tokens": 1, "output_tokens": 2}}
         )
 
+    async def fetch_and_cache_model_catalog(config):
+        # 3.1.x API: async, stores internally, answers the fresh catalog or None.
+        return None
+
     model_catalog = fake_module(
         "vibe.core.model_catalog",
         load_cached_model_catalog=lambda config: types.SimpleNamespace(models=[]),
-        fetch_and_cache_model_catalog=lambda config: None,
+        fetch_and_cache_model_catalog=fetch_and_cache_model_catalog,
     )
     core_config = fake_module(
         "vibe.core.config",
