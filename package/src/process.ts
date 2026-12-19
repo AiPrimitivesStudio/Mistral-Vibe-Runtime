@@ -395,7 +395,12 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                     requestBodyValues: undefined,
                     statusCode: event.status,
                     responseHeaders: event.headers ?? {},
-                    isRetryable: true,
+                    // Retryability follows the status the API actually
+                    // returned: 408/429/5xx are worth re-issuing; every other
+                    // 4xx (402 budget exhausted, 404 model gone, 400/401/403)
+                    // is a settled answer, so OpenCode must surface it instead
+                    // of looping retries against a condition that cannot heal.
+                    isRetryable: event.status === 408 || event.status === 429 || event.status >= 500,
                   })
             }
             if (event.type === "result")

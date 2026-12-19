@@ -565,6 +565,13 @@ async def main():
     # The catalog helpers changed within 3.1.x: since 3.1.2 fetching and storing
     # are separate calls and the on-disk cache is keyed by the fetching account
     # and endpoint.
+    #
+    # fetch_fresh is the branch-appropriate "fetch and store now" call a
+    # generate request uses when its model is missing from the loaded catalog;
+    # refresh_note names what that attempt actually did so the miss error stays
+    # honest instead of guessing.
+    refresh_note = ""
+    fetch_fresh = None
     if hasattr(model_catalog, "fetch_and_cache_model_catalog"):
         # 3.1.0/3.1.1: one call fetches and stores, keyed by the user config.
         catalog = model_catalog.load_cached_model_catalog(config)
@@ -580,6 +587,11 @@ async def main():
             if latest is not None:
                 catalog = latest
                 source = "remote"
+
+        async def fetch_fresh():  # noqa: F811 - the legacy branch's fetch
+            return await model_catalog.fetch_and_cache_model_catalog(
+                config.model_copy(update={"experimental_enable_model_catalog": True})
+            )
     else:
         # 3.2.2: resolve the credential provider once and key the disk cache
         # the way the CLI does (principal, principal@api_base off-default).
@@ -655,6 +667,38 @@ async def main():
                 source = "remote"
                 if disk_key:
                     store_cached_model_catalog(disk_key, latest)
+
+        if credential is not None and api_base:
+
+            async def fetch_fresh():  # noqa: F811 - the 3.2.2 branch's fetch
+                latest = await fetch_model_catalog(api_base, credential)
+                if latest is not None and disk_key:
+                    store_cached_model_catalog(disk_key, latest)
+                return latest
+
+    # A generate request otherwise trusts the on-disk catalog (fetches belong
+    # to probes). When the requested model is not in the loaded catalog, fetch
+    # once and re-check before declaring it gone: a model-list update must
+    # never require a reconnect.
+    if (
+        request["type"] == "generate"
+        and fetch_fresh is not None
+        and catalog is not None
+        and request["model"] not in {entry.id for entry in catalog.models}
+    ):
+        latest = None
+        try:
+            async with asyncio.timeout(5):
+                latest = await fetch_fresh()
+        except TimeoutError:
+            latest = None
+        if latest is not None:
+            catalog = latest
+            source = "remote"
+            refresh_note = "refreshed just now"
+        else:
+            refresh_note = "the fresh fetch returned nothing (see the diagnostics log)"
+
     if catalog is not None:
         await apply_model_catalog(orchestrator, catalog)
         config = orchestrator.config
@@ -733,10 +777,21 @@ async def main():
 
     model = models.get(request["model"])
     if model is None:
+        # Non-retryable on purpose: OpenCode's retry schedule must not re-issue
+        # a request for a model the catalog does not serve (that loop was the
+        # "Retrying · attempt 4" seen in the field). The 404 tells the client
+        # the truth and points at the picker, which the catalog refresh keeps
+        # current without any reconnect.
+        detail = f" - the catalog was {refresh_note}." if refresh_note else "."
         emit(
             {
                 "type": "error",
-                "message": "Model is no longer available in Vibe. Reconnect Mistral Vibe to refresh the model list.",
+                "status": 404,
+                "message": (
+                    f"Model {request['model']} is not in Vibe's model catalog for this "
+                    f"account{detail} Pick a current model from the model list; it "
+                    "refreshes automatically."
+                ),
             }
         )
         return

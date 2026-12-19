@@ -94,7 +94,26 @@ test("run() rejects with the bridge error as an APICallError carrying the status
   const { emit } = collect()
   await assert.rejects(
     run(generate("bridge-error"), emit, new AbortController().signal, accountA),
-    (error) => APICallError.isInstance(error) && error.message === "boom from fake bridge" && error.statusCode === 402,
+    (error) =>
+      APICallError.isInstance(error) &&
+      error.message === "boom from fake bridge" &&
+      error.statusCode === 402 &&
+      // Budget exhaustion is a settled answer: retrying it cannot heal it.
+      error.isRetryable === false,
+  )
+})
+
+test("run() rejects a model missing from the catalog as a non-retryable 404 naming the model", async () => {
+  const { emit } = collect()
+  await assert.rejects(
+    run(generate("model-gone"), emit, new AbortController().signal, accountA),
+    (error) =>
+      APICallError.isInstance(error) &&
+      error.statusCode === 404 &&
+      error.isRetryable === false &&
+      error.message.includes("ghost-model") &&
+      error.message.includes("refreshed") &&
+      !error.message.includes("Reconnect Mistral Vibe"),
   )
 })
 
