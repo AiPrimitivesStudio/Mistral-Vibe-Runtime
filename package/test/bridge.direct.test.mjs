@@ -138,7 +138,11 @@ test("bridge generate with an unknown model reports a clean error", async () => 
   )
   const error = events.find((event) => event.type === "error")
   assert.ok(error, "unknown model must emit an error event, not a crash")
-  assert.match(error.message, /no longer available|not logged in/)
+  // The miss is honest and settled: it names the model and states what the
+  // catalog refresh did, with a 404 the client must not retry.
+  assert.match(error.message, /definitely-not-a-model is not in Vibe's model catalog/)
+  assert.match(error.message, /refreshed just now|fresh fetch returned nothing/)
+  assert.equal(error.status, 404)
 })
 
 test("bridge.py requests carry the vibe_code billing metadata (source contract)", async () => {
