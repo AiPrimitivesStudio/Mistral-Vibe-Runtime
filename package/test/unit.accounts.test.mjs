@@ -183,10 +183,7 @@ test("originalStorePath appears ONLY at its definition, in comments, and as the 
     assert.ok(end > start, `${marker}'s span is found`)
     return { start, end }
   }
-  const spans = [
-    span("export async function copyOriginalStoreOnce"),
-    span("export async function ensureSealingKey"),
-  ]
+  const spans = [span("export async function copyOriginalStoreOnce"), span("export async function ensureSealingKey")]
   const codeOccurrences = []
   for (const entry of readdirSync(srcDir)) {
     if (!entry.endsWith(".ts")) continue
