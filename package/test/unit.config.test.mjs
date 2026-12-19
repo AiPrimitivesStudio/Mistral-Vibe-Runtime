@@ -21,7 +21,7 @@ import {
 // byte-exact so a wording drift fails loudly. One rendering choice the
 // design leaves open: the ${namespaces} list is the account namespaces,
 // comma-joined plain (the empty-list rendering is pinned by the design).
-const REJECT_MAIN = `The "main" flag is removed: every account is a named account with its own credential store (~/.vibe/file_keyring.<slug>.json) and its own model namespace (<slug>/<model>). Remove "main": true from the entry and keep its name. The plugin never reads or writes the original ~/.vibe/file_keyring.json - that file stays the vibe CLI's own store.`
+const REJECT_MAIN = `The "main" flag is removed: every account is a named account with its own credential store (~/.vibe/file_keyring.<slug>.json) and its own model namespace (<slug>/<model>). Remove "main": true from the entry and keep its name. The plugin never writes the original ~/.vibe/file_keyring.json - it reads it only to copy the sealing key into an account store that lacks it (the split-store repair), and otherwise that file stays the vibe CLI's own store.`
 
 const UNNAMED_ENTRY = `Every account entry needs a name - the unnamed main entry disappeared with the main concept. Name the account; the name derives its store file_keyring.<slug>.json and its <slug>/<model> namespace.`
 

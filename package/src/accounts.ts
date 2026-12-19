@@ -253,7 +253,22 @@ export async function onboardLogin(account: Account, deps: LoginDeps = {}): Prom
     return "timeout"
   })()
   await Promise.race([launched, storePoll])
-  return { status: await storePoll, authUrl: reportedUrl }
+  const verdict = await storePoll
+  // A completed sign-in must leave a WHOLE store: the sealing key and the
+  // sealed tokens in the one file the bridge reads. A split store (key only
+  // in the CLI's original store) unseals nothing and silently collapses the
+  // model list, so heal it here with the same read/exists dependencies.
+  if (verdict === "completed") {
+    try {
+      await ensureSealingKey(storePath, { read })
+    } catch (error) {
+      console.error(
+        "Mistral Vibe: the sealing key could not be added to the account store",
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+  return { status: verdict, authUrl: reportedUrl }
 }
 
 // --- the optional copy (design section 4): the one-time original-store copy --
@@ -308,6 +323,74 @@ const removeDefault = (path: string) => rm(path, { force: true })
 const tempTargetPath = (target: string) =>
   join(dirname(target), `.${basename(target)}.copy-${randomBytes(6).toString("hex")}.tmp`)
 
+/** The keyring service and entry Vibe seals OIDC tokens with. */
+const OIDC_SERVICE = "ai.mistral.vibe.oidc"
+const OIDC_KEY_ENTRY = "cli-oidc:v1:key"
+
+/** What the sealing-key migration found (or did) for one account store. */
+export type SealingKeyResult = { status: "present" | "copied" | "no-store" | "no-source-key" }
+
+export interface SealingKeyDeps {
+  /** The store to copy the key FROM. Default: originalStorePath(). */
+  sourcePath?: () => string
+  exists?: (path: string) => Promise<boolean>
+  /** Read a store's content (text or bytes - both flow in from the login deps). */
+  read?: (path: string) => Promise<string | Buffer | undefined>
+  write?: (path: string, bytes: Buffer) => Promise<void>
+  rename?: (from: string, to: string) => Promise<void>
+  remove?: (path: string) => Promise<void>
+}
+
+/**
+ * THE SPLIT-STORE REPAIR: an account store that carries sealed OIDC tokens
+ * must also carry the KEY that sealed them - Vibe reads both entries from the
+ * one keyring store the plugin points `VIBE_FILE_KEYRING_PATH` at. The field
+ * failure: the key lived only in the vibe CLI's own `~/.vibe/file_keyring.json`
+ * while `file_keyring.<slug>.json` held `cli-oidc:v1:tokens`, so unsealing
+ * answered None, the probe fell back to `source: local` (one model,
+ * authenticated: false) and the model list silently collapsed.
+ *
+ * The migration copies ONLY the missing key entry into the account store:
+ * the source is opened READ-ONLY (it stays the CLI's own estate, never
+ * written), the write is ATOMIC (temp file in the target's directory, then
+ * rename), the sealed tokens are preserved, and a store that is already whole
+ * is left untouched. An unreadable store or source throws with the REAL parse
+ * cause - never a silent rewrite.
+ */
+export async function ensureSealingKey(target: string, deps: SealingKeyDeps = {}): Promise<SealingKeyResult> {
+  const effective: SealingKeyDeps = { ...deps, ...sealingKeyOverride }
+  const source = effective.sourcePath?.() ?? originalStorePath()
+  const exists = effective.exists ?? existsDefault
+  const read = effective.read ?? readBytesDefault
+  const write = effective.write ?? writeFileDefault
+  const renameTo = effective.rename ?? renameDefault
+  const remove = effective.remove ?? removeDefault
+  const text = (value: string | Buffer | undefined, path: string) => {
+    if (value === undefined) throw new Error(`The keyring store could not be read: ${path}`)
+    return typeof value === "string" ? value : value.toString("utf8")
+  }
+  if (!(await exists(target))) return { status: "no-store" }
+  const store = JSON.parse(text(await read(target), target)) as Record<string, Record<string, string>>
+  if (typeof store[OIDC_SERVICE]?.[OIDC_KEY_ENTRY] === "string") return { status: "present" }
+  if (!(await exists(source))) return { status: "no-source-key" }
+  const origin = JSON.parse(text(await read(source), source)) as Record<string, Record<string, string>>
+  const key = origin[OIDC_SERVICE]?.[OIDC_KEY_ENTRY]
+  if (typeof key !== "string" || key.length === 0) return { status: "no-source-key" }
+  const merged = {
+    ...store,
+    [OIDC_SERVICE]: { ...(store[OIDC_SERVICE] ?? {}), [OIDC_KEY_ENTRY]: key },
+  }
+  const temp = tempTargetPath(target)
+  try {
+    await write(temp, Buffer.from(JSON.stringify(merged), "utf8"))
+    await renameTo(temp, target)
+  } catch (error) {
+    await remove(temp).catch(() => {})
+    throw error
+  }
+  return { status: "copied" }
+}
+
 /**
  * The one-time copy of the vibe CLI's ORIGINAL store into a new account's
  * own store (the plugin's `--copy-login` convenience): the source is opened
@@ -353,6 +436,14 @@ export async function copyOriginalStoreOnce(target: string, deps: CopyDeps = {})
 let overrideDeps: LoginDeps | undefined
 export function _setLoginDeps(deps: LoginDeps | undefined) {
   overrideDeps = deps
+}
+
+// Test seam (the _set* pattern): substitute the sealing-key migration's
+// filesystem deps so it is testable offline - no test ever reads the user's
+// real ~/.vibe store. `undefined` restores production.
+let sealingKeyOverride: SealingKeyDeps | undefined
+export function _setSealingKeyDeps(deps: SealingKeyDeps | undefined) {
+  sealingKeyOverride = deps
 }
 
 // Test seam (the _set* pattern): substitute the copy's filesystem deps so the
