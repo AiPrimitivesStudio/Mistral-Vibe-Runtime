@@ -165,21 +165,25 @@ test("onboardLogin requires the account: no undefined call, no original-store fa
   assert.equal(reads, 0, "the original store is never even read")
 })
 
-test("originalStorePath appears ONLY at its definition, in comments, and as the copy helper's default source", async () => {
-  // The reworked slice-2 guard (design section 4): the copy helper reads
-  // originalStorePath() as its default SOURCE - a read-only use, never a
-  // write target, never an environment()/onboardLogin() argument. Pinned at
-  // source level (the repo's established pattern): exactly one code
-  // occurrence is allowed in the whole src tree, and it must sit inside the
-  // copy helper's span as the default-source read.
+test("originalStorePath appears ONLY at its definition, in comments, and as the two read-only default sources", async () => {
+  // The reworked guard (design section 4, amended 2026-12-19): TWO helpers may
+  // read originalStorePath() as a default SOURCE - the copy helper (--copy-login)
+  // and the sealing-key migration (which reads ONLY the key entry to repair a
+  // store whose sealed tokens lost their key). It is never a write target and
+  // never an environment()/onboardLogin() argument. Pinned at source level:
+  // every code occurrence must sit inside one of the two helpers' spans.
   const { originalStorePath } = await import("../src/accounts.ts")
   assert.equal(typeof originalStorePath, "function", "the export survives (the copy helper's default source)")
   const srcDir = fileURLToPath(new URL("../src/", import.meta.url))
   const accountsSource = await readFile(new URL("../src/accounts.ts", import.meta.url), "utf8")
-  const helperStart = accountsSource.indexOf("export async function copyOriginalStoreOnce")
-  assert.ok(helperStart >= 0, "the copy helper exists in accounts.ts")
-  const helperEnd = accountsSource.indexOf("\n}", helperStart)
-  assert.ok(helperEnd > helperStart, "the copy helper's span is found")
+  const span = (marker) => {
+    const start = accountsSource.indexOf(marker)
+    assert.ok(start >= 0, `${marker} exists in accounts.ts`)
+    const end = accountsSource.indexOf("\n}", start)
+    assert.ok(end > start, `${marker}'s span is found`)
+    return { start, end }
+  }
+  const spans = [span("export async function copyOriginalStoreOnce"), span("export async function ensureSealingKey")]
   const codeOccurrences = []
   for (const entry of readdirSync(srcDir)) {
     if (!entry.endsWith(".ts")) continue
@@ -198,11 +202,11 @@ test("originalStorePath appears ONLY at its definition, in comments, and as the 
       assert.equal(
         entry,
         "accounts.ts",
-        `${entry}:${index + 1} references originalStorePath outside accounts.ts - only the copy helper may read it`,
+        `${entry}:${index + 1} references originalStorePath outside accounts.ts - only the two read-only helpers may read it`,
       )
       assert.ok(
-        start > helperStart && start < helperEnd,
-        `${entry}:${index + 1} sits outside the copy helper's span (no login fallback, no store write, no ` +
+        spans.some((s) => start > s.start && start < s.end),
+        `${entry}:${index + 1} sits outside the copy helper's and the sealing-key helper's spans (no login fallback, no store write, no ` +
           `environment()/onboardLogin argument): ${trimmed}`,
       )
       assert.doesNotMatch(
@@ -219,8 +223,8 @@ test("originalStorePath appears ONLY at its definition, in comments, and as the 
   }
   assert.equal(
     codeOccurrences.length,
-    1,
-    `exactly one code reference may exist - the copy helper's default source; found: ${JSON.stringify(codeOccurrences)}`,
+    2,
+    `exactly two read-only code references may exist - the copy helper's and the sealing-key helper's default source; found: ${JSON.stringify(codeOccurrences)}`,
   )
 })
 
