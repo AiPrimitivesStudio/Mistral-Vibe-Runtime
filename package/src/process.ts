@@ -104,12 +104,17 @@ export function _setRequestIdleTimeoutMs(ms: number | undefined) {
 // event (runaway output, memory corruption) and must fail loudly, not be read.
 const MAX_PROTOCOL_LINE_BYTES = 32 * 1024 * 1024
 
+// A stage breadcrumb (bridge.py's phase()): the only thing a silent worker
+// can say about where it stopped. Written to stderr, never to the NDJSON
+// stdout, so it can never be mistaken for a protocol event.
+const PHASE_LINE = /^phase:([a-z][a-z-]*)$/
+
 // One idle worker PER ACCOUNT with Vibe already imported. A request takes
 // its account's worker, runs once and exits exactly like a cold process; a
 // fresh standby is started for that same account. Accounts never share
 // workers: the pool is keyed by account, and the env-identity comparison
 // guards reuse within an account.
-type Worker = ChildProcessByStdio<Writable, Readable, null>
+type Worker = ChildProcessByStdio<Writable, Readable, Readable>
 type WarmWorker = { child: Worker; executable: string; env: string; timer: ReturnType<typeof setTimeout> }
 const warm = new Map<string, WarmWorker>()
 const accountKey = (account: Account) => account.id
@@ -168,7 +173,7 @@ function prewarm(executable: string, account: Account) {
   if (!settings.config.prewarm || warm.has(key)) return
   try {
     const child = spawn(executable, ["-u", settings.bridge, "--warm"], {
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: JSON.parse(environment(account)),
     })
@@ -178,6 +183,7 @@ function prewarm(executable: string, account: Account) {
     child.on("error", () => {})
     child.stdin.on("error", () => {})
     child.stdout.on("data", () => {}) // Nothing is expected before a request; drop it.
+    child.stderr.on("data", () => {}) // Stage breadcrumbs: only the request that owns the worker reads them.
     child.once("close", () => {
       clearTimeout(entry.timer)
       if (warm.get(key) === entry) warm.delete(key)
@@ -217,7 +223,7 @@ function acquire(executable: string, standby: boolean, account: Account): Worker
   }
   discard(key)
   const child = spawn(executable, ["-u", settings.bridge], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
     env: JSON.parse(env),
   })
@@ -311,6 +317,22 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     const decoder = new StringDecoder("utf8")
     let terminal = false
     let failure: Error | undefined
+    // The last stage the worker reported (bridge.py's phase()): a worker
+    // that goes silent cannot say where it stopped, so the idle bound below
+    // names the stage it reached. Stage names only, never request content.
+    let stage: string | undefined
+    let stageBuffer = ""
+    child.stderr.on("data", (data: Buffer) => {
+      stageBuffer += data.toString("utf8")
+      const lines = stageBuffer.split("\n")
+      stageBuffer = lines.pop() ?? ""
+      // A stage line is tiny; a runaway buffer is not one of ours.
+      if (stageBuffer.length > 4096) stageBuffer = ""
+      for (const line of lines) {
+        const match = PHASE_LINE.exec(line.trim())
+        if (match) stage = match[1]
+      }
+    })
     // Events the consumer actually received: 0 means nothing streamed (a
     // retry cannot duplicate content), >= 1 means a partial stream.
     let emitted = 0
@@ -321,8 +343,16 @@ export async function run(request: object, emit: (event: Event) => void, signal:
     const armIdle = () => {
       clearTimeout(idle)
       idle = setTimeout(() => {
+        const seconds = requestIdleTimeoutMs / 1000
+        // Name what actually went quiet: no first token (the whole request
+        // never started streaming) versus a stream that stopped mid-flight.
+        const silence =
+          emitted === 0
+            ? `Mistral Vibe produced no first token within ${seconds}s`
+            : `Mistral Vibe stopped streaming for ${seconds}s`
+        const where = stage === undefined ? "" : ` (the bridge last reported stage: ${stage})`
         const message =
-          `Mistral Vibe produced no protocol event for ${requestIdleTimeoutMs / 1000}s - ` +
+          `${silence}${where} - ` +
           "the bridge worker was killed so a retry starts fresh; if this keeps happening, " +
           "check the plugin's diagnostics log at ~/.vibe/opencode-mistral-vibe-errors.log"
         // Zero events = nothing streamed, so a retry cannot duplicate content

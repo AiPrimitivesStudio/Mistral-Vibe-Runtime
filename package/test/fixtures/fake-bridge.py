@@ -268,6 +268,16 @@ elif scenario == "slow-stream":
     send({"type": "text", "text": "three"})
     time.sleep(0.05)
     send(RESULT)
+elif scenario == "stalled-after-send":
+    # The real bridge's shape when the API call itself goes silent: the phase
+    # breadcrumbs are already on stderr, then nothing. The idle-bound error
+    # must name the last stage instead of leaving a mystery.
+    for stage in ("start", "ready", "credentials", "sent"):
+        sys.stderr.write(f"phase:{stage}\n")
+        sys.stderr.flush()
+    import time
+
+    time.sleep(600)
 elif scenario == "budget-error":
     send(
         {
