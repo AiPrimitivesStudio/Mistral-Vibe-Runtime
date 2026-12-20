@@ -37,17 +37,17 @@ const fakeFs = ({ files, writes, renames, removals }) => ({
 test("an account store missing the sealing key gets it copied from the source", async () => {
   const files = {
     "/vibe/file_keyring.json": storeWith({ [KEY_ENTRY]: "KEY" }),
-    "/vibe/file_keyring.green.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
+    "/vibe/file_keyring.gamma.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
   }
   const writes = []
   const renames = []
   const removals = []
-  const result = await ensureSealingKey("/vibe/file_keyring.green.json", {
+  const result = await ensureSealingKey("/vibe/file_keyring.gamma.json", {
     sourcePath: () => "/vibe/file_keyring.json",
     ...fakeFs({ files, writes, renames, removals }),
   })
   assert.equal(result.status, "copied")
-  const saved = JSON.parse(files["/vibe/file_keyring.green.json"])
+  const saved = JSON.parse(files["/vibe/file_keyring.gamma.json"])
   assert.equal(saved[SERVICE][KEY_ENTRY], "KEY", "the key lands in the account store")
   assert.equal(saved[SERVICE][TOKENS_ENTRY], "SEALED", "the sealed tokens are preserved")
   assert.equal(writes.length, 1, "one atomic write")
@@ -59,10 +59,10 @@ test("an account store missing the sealing key gets it copied from the source", 
 test("a store that already carries the key is left alone", async () => {
   const files = {
     "/vibe/file_keyring.json": storeWith({ [KEY_ENTRY]: "OTHER" }),
-    "/vibe/file_keyring.green.json": storeWith({ [KEY_ENTRY]: "KEY", [TOKENS_ENTRY]: "SEALED" }),
+    "/vibe/file_keyring.gamma.json": storeWith({ [KEY_ENTRY]: "KEY", [TOKENS_ENTRY]: "SEALED" }),
   }
   const writes = []
-  const result = await ensureSealingKey("/vibe/file_keyring.green.json", {
+  const result = await ensureSealingKey("/vibe/file_keyring.gamma.json", {
     sourcePath: () => "/vibe/file_keyring.json",
     ...fakeFs({ files, writes, renames: [], removals: [] }),
   })
@@ -73,10 +73,10 @@ test("a store that already carries the key is left alone", async () => {
 test("no source key means the account keeps its store and the verdict says so", async () => {
   const files = {
     "/vibe/file_keyring.json": storeWith({}),
-    "/vibe/file_keyring.green.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
+    "/vibe/file_keyring.gamma.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
   }
   const writes = []
-  const result = await ensureSealingKey("/vibe/file_keyring.green.json", {
+  const result = await ensureSealingKey("/vibe/file_keyring.gamma.json", {
     sourcePath: () => "/vibe/file_keyring.json",
     ...fakeFs({ files, writes, renames: [], removals: [] }),
   })
@@ -85,9 +85,9 @@ test("no source key means the account keeps its store and the verdict says so", 
 })
 
 test("an absent source store never fails the account: it reports no-source-key", async () => {
-  const files = { "/vibe/file_keyring.green.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }) }
+  const files = { "/vibe/file_keyring.gamma.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }) }
   const writes = []
-  const result = await ensureSealingKey("/vibe/file_keyring.green.json", {
+  const result = await ensureSealingKey("/vibe/file_keyring.gamma.json", {
     sourcePath: () => "/vibe/file_keyring.json",
     ...fakeFs({ files, writes, renames: [], removals: [] }),
   })
@@ -98,11 +98,11 @@ test("an absent source store never fails the account: it reports no-source-key",
 test("an unreadable account store surfaces the real parse cause", async () => {
   const files = {
     "/vibe/file_keyring.json": storeWith({ [KEY_ENTRY]: "KEY" }),
-    "/vibe/file_keyring.green.json": "not json at all",
+    "/vibe/file_keyring.gamma.json": "not json at all",
   }
   const writes = []
   await assert.rejects(
-    ensureSealingKey("/vibe/file_keyring.green.json", {
+    ensureSealingKey("/vibe/file_keyring.gamma.json", {
       sourcePath: () => "/vibe/file_keyring.json",
       ...fakeFs({ files, writes, renames: [], removals: [] }),
     }),
@@ -125,11 +125,11 @@ test("an absent account store reports no-store instead of creating one", async (
 test("an unreadable source store surfaces the real parse cause and writes nothing", async () => {
   const files = {
     "/vibe/file_keyring.json": "{ broken",
-    "/vibe/file_keyring.green.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
+    "/vibe/file_keyring.gamma.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
   }
   const writes = []
   await assert.rejects(
-    ensureSealingKey("/vibe/file_keyring.green.json", {
+    ensureSealingKey("/vibe/file_keyring.gamma.json", {
       sourcePath: () => "/vibe/file_keyring.json",
       ...fakeFs({ files, writes, renames: [], removals: [] }),
     }),
@@ -141,11 +141,11 @@ test("an unreadable source store surfaces the real parse cause and writes nothin
 test("a failed rename removes the temp file and rethrows the real cause", async () => {
   const files = {
     "/vibe/file_keyring.json": storeWith({ [KEY_ENTRY]: "KEY" }),
-    "/vibe/file_keyring.green.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
+    "/vibe/file_keyring.gamma.json": storeWith({ [TOKENS_ENTRY]: "SEALED" }),
   }
   const removals = []
   await assert.rejects(
-    ensureSealingKey("/vibe/file_keyring.green.json", {
+    ensureSealingKey("/vibe/file_keyring.gamma.json", {
       sourcePath: () => "/vibe/file_keyring.json",
       exists: async (path) => Object.hasOwn(files, path) || path.includes(".tmp"),
       read: async (path) => Buffer.from(files[path] ?? "{}", "utf8"),
