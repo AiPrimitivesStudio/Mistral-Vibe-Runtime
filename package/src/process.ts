@@ -95,6 +95,31 @@ const WARM_IDLE_MS = 10 * 60 * 1000
 const REQUEST_IDLE_TIMEOUT_MS = 300_000
 let requestIdleTimeoutMs = REQUEST_IDLE_TIMEOUT_MS
 
+/**
+ * The 429's human hint: when the response carries a usable retry-after
+ * (retry-after-ms preferred, then retry-after seconds - the same precedence
+ * as auto.ts noteRateLimit), say WHEN the account should be safe to use
+ * again in LOCAL wall-clock time plus the raw delay. Informational only:
+ * OpenCode's own retry schedule reads the responseHeaders and already
+ * honors the delay, and a missing or unusable header adds NOTHING (never
+ * guess a time the provider never gave).
+ */
+const retryAfterHint = (headers: Record<string, string> | undefined): string => {
+  const msHeader = Number(headers?.["retry-after-ms"])
+  const secondsHeader = Number(headers?.["retry-after"])
+  const ms =
+    headers?.["retry-after-ms"] !== undefined && Number.isFinite(msHeader)
+      ? msHeader
+      : headers?.["retry-after"] !== undefined && Number.isFinite(secondsHeader)
+        ? secondsHeader * 1000
+        : undefined
+  if (ms === undefined || ms <= 0) return ""
+  const at = new Date(Date.now() + ms)
+  const clock = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`
+  const human = ms >= 60_000 ? `${Math.round(ms / 60_000)}min` : `${Math.round(ms / 1000)}s`
+  return ` - this account should be safe to use again around ${clock} (retry-after ${human})`
+}
+
 /** Test seam: substitute the idle bound (undefined restores the default). */
 export function _setRequestIdleTimeoutMs(ms: number | undefined) {
   requestIdleTimeoutMs = ms === undefined ? REQUEST_IDLE_TIMEOUT_MS : ms
@@ -420,7 +445,12 @@ export async function run(request: object, emit: (event: Event) => void, signal:
               throw event.status === undefined
                 ? new Error(event.message)
                 : new APICallError({
-                    message: event.message,
+                    // The 429's human hint: WHEN the account is safe to use
+                    // again in local wall-clock time, computed from the
+                    // provider's own retry-after header - informational only
+                    // (OpenCode's retry schedule reads the responseHeaders and
+                    // already honors the delay). No usable header, no guess.
+                    message: event.status === 429 ? `${event.message}${retryAfterHint(event.headers)}` : event.message,
                     url: event.url ?? "https://api.mistral.ai",
                     requestBodyValues: undefined,
                     statusCode: event.status,
