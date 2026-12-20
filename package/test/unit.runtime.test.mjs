@@ -144,7 +144,7 @@ test("installRuntime: installs via the seam, writes marker + interpreter, repeat
     assert.ok(existsSync(join(dir, MARKER)), "the marker must exist")
     const marker = JSON.parse(readMarker(dir))
     assert.equal(marker.version, REQUIRED_VIBE_VERSION)
-    await installRuntime(dir) // replace-in-place must also work
+    await installRuntime(dir) // replace-in-place must also alpha
     assert.ok(existsSync(pyIn(dir)))
   } finally {
     configure({ installer: undefined })

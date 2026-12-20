@@ -391,7 +391,7 @@ test("the seam: _setCopyDeps substitutes the fs deps and _setCopyDeps(undefined)
   const files = new Map()
   const calls = []
   const sourcePath = "C:/fake/original/file_keyring.json"
-  const targetPath = "C:/fake/work/file_keyring.alpha.json"
+  const targetPath = "C:/fake/alpha/file_keyring.alpha.json"
   files.set(sourcePath, Buffer.from("FAKE-ORIGINAL"))
   _setCopyDeps({
     sourcePath: () => sourcePath,
