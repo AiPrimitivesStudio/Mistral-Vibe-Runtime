@@ -691,3 +691,29 @@ test("the prewarm pool keeps one worker per account with no cross-account reuse"
     process.env.FAKE_BRIDGE_WARM_PID_FILE = warmFileDefault
   }
 })
+
+test("run() appends the wall-clock safe-again hint to a 429 carrying retry-after headers", async () => {
+  const { emit } = collect()
+  await assert.rejects(
+    run(generate("bridge-error-headers"), emit, new AbortController().signal, accountA),
+    (error) =>
+      APICallError.isInstance(error) &&
+      error.statusCode === 429 &&
+      // retry-after-ms 5000 wins over retry-after: the hint names WHEN the
+      // account is safe again in local wall-clock time plus the raw delay -
+      // informational only; OpenCode's schedule reads the responseHeaders.
+      /safe to use again around \d{2}:\d{2} \(retry-after 5s\)/.test(error.message),
+  )
+})
+
+test("run() adds no hint to a 429 without a usable retry-after header", async () => {
+  const { emit } = collect()
+  await assert.rejects(
+    run(generate("bridge-error-no-retry-after"), emit, new AbortController().signal, accountA),
+    (error) =>
+      APICallError.isInstance(error) &&
+      error.statusCode === 429 &&
+      !error.message.includes("safe to use again") &&
+      !error.message.includes("retry-after"),
+  )
+})

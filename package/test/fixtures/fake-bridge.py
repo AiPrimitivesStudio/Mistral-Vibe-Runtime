@@ -221,6 +221,16 @@ elif scenario == "bridge-error-headers":
             "url": "https://api.mistral.ai/v1/chat/completions",
         }
     )
+elif scenario == "bridge-error-no-retry-after":
+    send(
+        {
+            "type": "error",
+            "message": "SDKError: API error occurred: Status 429. Body: {'code': '1300'}",
+            "status": 429,
+            "headers": {"x-ratelimit-remaining-req-minute": "0"},
+            "url": "https://api.mistral.ai/v1/chat/completions",
+        }
+    )
 elif scenario == "bridge-error-no-status":
     send({"type": "error", "message": "no status in this failure"})
 elif scenario == "model-gone":
