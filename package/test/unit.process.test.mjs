@@ -152,7 +152,7 @@ test("resolvePython() uses the plugin-managed runtime when it exists", async () 
     assert.equal(resolveConfig({}).accounts.length, 0, "zero configured accounts, no hidden default")
     const resolved = resolveConfig({ accounts: [{ name: "Alpha" }] }).accounts
     assert.equal(resolved.length, 1, "the list resolves to exactly its entries - nothing is prepended")
-    assert.equal(vibeLoginHint(resolved[0]), "/opencode-mistral-vibe:accounts login Work")
+    assert.equal(vibeLoginHint(resolved[0]), "/opencode-mistral-vibe:accounts login Alpha")
   } finally {
     baseline()
     rmSync(root, { recursive: true, force: true })
@@ -246,7 +246,7 @@ test("python() keeps scanning PATH for the extensionless vibe on posix", async (
 // --- per-account env (multi-account T3) ---
 
 test("environment(account) always sets the account's own credential store (every account is named)", () => {
-  const work = JSON.parse(
+  const alpha = JSON.parse(
     environment({
       name: "Alpha",
       id: "mistral-vibe-alpha",
@@ -254,10 +254,10 @@ test("environment(account) always sets the account's own credential store (every
       credentials: "C:/x/file_keyring.alpha.json",
     }),
   )
-  assert.equal(work.VIBE_FILE_KEYRING_PATH, "C:/x/file_keyring.alpha.json")
-  assert.equal(work.VIBE_CLI_OIDC_ENABLED, "1", "the rest of the child env is untouched")
-  assert.equal(work.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring")
-  const personal = JSON.parse(
+  assert.equal(alpha.VIBE_FILE_KEYRING_PATH, "C:/x/file_keyring.alpha.json")
+  assert.equal(alpha.VIBE_CLI_OIDC_ENABLED, "1", "the rest of the child env is untouched")
+  assert.equal(alpha.PYTHON_KEYRING_BACKEND, "vibe_file_keyring.FileKeyring")
+  const beta = JSON.parse(
     environment({
       name: "Beta",
       id: "mistral-vibe-beta",
@@ -266,7 +266,7 @@ test("environment(account) always sets the account's own credential store (every
     }),
   )
   assert.equal(
-    personal.VIBE_FILE_KEYRING_PATH,
+    beta.VIBE_FILE_KEYRING_PATH,
     "C:/x/file_keyring.beta.json",
     "EVERY account gets its own store override - there is no no-override branch",
   )
