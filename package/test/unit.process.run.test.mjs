@@ -341,8 +341,9 @@ test("run() rejects a fully silent bridge with a retryable APICallError 408", as
         APICallError.isInstance(error) &&
         error.statusCode === 408 &&
         error.isRetryable === true &&
-        /produced no protocol event for 0\.15s/.test(error.message) &&
-        error.message.includes("opencode-mistral-vibe-errors.log"),
+        /produced no first token within 0\.15s/.test(error.message) &&
+        error.message.includes("opencode-mistral-vibe-errors.log") &&
+        !error.message.includes("last reported stage"),
     )
     assert.equal(events.length, 0, "the fully silent bridge emitted nothing before the idle bound fired")
   } finally {
@@ -358,7 +359,7 @@ test("run() keeps a partial-stream idle failure a plain non-retryable Error (the
     await assert.rejects(
       run(generate("hang"), (event) => events.push(event), new AbortController().signal, accountA),
       (error) =>
-        /produced no protocol event for 0\.15s/.test(error.message) &&
+        /stopped streaming for 0\.15s/.test(error.message) &&
         error.message.includes("opencode-mistral-vibe-errors.log") &&
         !APICallError.isInstance(error) &&
         error.isRetryable === undefined,
@@ -367,6 +368,32 @@ test("run() keeps a partial-stream idle failure a plain non-retryable Error (the
   } finally {
     _setRequestIdleTimeoutMs(undefined)
   }
+})
+
+test("run() names the last bridge stage when the worker goes silent after sending the request", async () => {
+  const { _setRequestIdleTimeoutMs } = await import("../src/process.ts")
+  _setRequestIdleTimeoutMs(250)
+  try {
+    const events = []
+    await assert.rejects(
+      run(generate("stalled-after-send"), (event) => events.push(event), new AbortController().signal, accountA),
+      (error) =>
+        APICallError.isInstance(error) &&
+        error.statusCode === 408 &&
+        error.isRetryable === true &&
+        /produced no first token within 0\.25s/.test(error.message) &&
+        error.message.includes("the bridge last reported stage: sent"),
+    )
+    assert.equal(events.length, 0, "stage breadcrumbs are not protocol events: nothing streamed")
+  } finally {
+    _setRequestIdleTimeoutMs(undefined)
+  }
+})
+
+test("bridge.py reports the startup stages the idle-bound error can name", () => {
+  const source = _readFileSync(fileURLToPath(new URL("../src/bridge.py", import.meta.url)), "utf8")
+  for (const stage of ["start", "ready", "credentials", "sent"])
+    assert.ok(source.includes(`phase("${stage}")`), `bridge.py must report the ${stage} stage`)
 })
 
 test("run() keeps a slow but live stream alive: the idle bound resets on every event", async () => {

@@ -19,6 +19,17 @@ def emit(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
+def phase(name):
+    """Report the startup stage to the parent on stderr (never on stdout).
+
+    A worker that goes silent cannot say where it stopped: the plugin's request
+    idle bound kills it, and the last stage it saw is what names the wedge in
+    the error instead of leaving it a mystery. Stage names only - no model,
+    account, prompt or response data ever rides along.
+    """
+    print(f"phase:{name}", file=sys.stderr, flush=True)
+
+
 # The runtime's own logger ("vibe"): the file-handler diagnostics the CLI and
 # the bridge share. Stdout is a private NDJSON transport - nothing but emit()
 # may write to it - so every bridge diagnostic goes through this logger.
@@ -517,12 +528,14 @@ async def main():
     if not line:
         return  # Parent went away before sending a request.
     request = json.loads(line)
+    phase("start")
     init_harness_files_manager("user")
     load_dotenv_values()
     # Only user model/connection settings; project tools, hooks and instructions
     # belong to OpenCode. No Vibe session or agent manager is constructed.
     orchestrator = await build_default_orchestrator()
     config = orchestrator.config
+    phase("ready")
     if request["type"] == "budget":
         # A budget request needs no catalog: it reads the account's own plan
         # budget from the platform, under the same credential the completion
@@ -804,6 +817,7 @@ async def main():
     from vibe.core.platform_auth import PlatformCredentialRequired
     from vibe.core.platform_auth._mistral import mistral_credentials, resolve_snapshot
 
+    phase("credentials")
     resolved = await platform_headers(mistral_credentials, resolve_snapshot, config, provider.api_base)
     if resolved is None:
         emit({"type": "error", "message": no_credential_message()})
@@ -856,6 +870,9 @@ async def main():
         if value.reasoning:
             emit({"type": "reasoning", "text": value.reasoning})
 
+    # The API call starts here: a worker silent past this stage is waiting on
+    # the network, not on startup or on the credential resolution above.
+    phase("sent")
     result = await execute_mistral_completion(
         TypeAdapter(list[RustMessage]).validate_python(request["messages"]),
         TypeAdapter(list[RustToolDefinition]).validate_python(request["tools"]),
