@@ -25,10 +25,10 @@ import { _setLoginDeps, _setSpawn, onboardLogin, oidcLoginDriver } from "../src/
 // spawns a real process.
 
 const namedAccount = {
-  name: "Work",
-  id: "mistral-vibe-work",
-  namespace: "work",
-  credentials: "C:/x/file_keyring.work.json",
+  name: "Alpha",
+  id: "mistral-vibe-alpha",
+  namespace: "alpha",
+  credentials: "C:/x/file_keyring.alpha.json",
 }
 
 const DRIVER = "C:/plugin/src/oidc_login.py"
@@ -249,7 +249,7 @@ test("copyOriginalStoreOnce copies the source to the target and leaves the sourc
     const bytes = Buffer.from('{"oidc":{"access_token":"ORIGINAL-TOKEN"}}', "utf8")
     writeFileSync(source, bytes)
     const before = readFileSync(source)
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     const result = await copyOriginalStoreOnce(target, { sourcePath: () => source })
     assert.deepEqual(result, { status: "copied" })
     assert.deepEqual(readFileSync(target), bytes, "the target's bytes equal the source's")
@@ -266,7 +266,7 @@ test("copyOriginalStoreOnce never overwrites an existing target", async () => {
   try {
     const source = join(dir, "file_keyring.json")
     writeFileSync(source, "ORIGINAL")
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     const existing = Buffer.from('{"already":"claimed"}', "utf8")
     writeFileSync(target, existing)
     const before = readFileSync(target)
@@ -283,7 +283,7 @@ test("copyOriginalStoreOnce skips with no target created when the source is abse
   const { copyOriginalStoreOnce } = await import("../src/accounts.ts")
   const dir = tempCopyDir()
   try {
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     const result = await copyOriginalStoreOnce(target, { sourcePath: () => join(dir, "file_keyring.json") })
     assert.deepEqual(result, { status: "skipped-source-absent" })
     assert.equal(existsSync(target), false, "no target file was created")
@@ -302,7 +302,7 @@ test("the default source is originalStorePath(): the helper probes it and never 
   const dir = tempCopyDir()
   try {
     const probed = []
-    const result = await copyOriginalStoreOnce(join(dir, "file_keyring.work.json"), {
+    const result = await copyOriginalStoreOnce(join(dir, "file_keyring.alpha.json"), {
       exists: async (path) => {
         probed.push(path)
         return false
@@ -335,7 +335,7 @@ test("an fs failure mid-copy throws the REAL cause, cleans the temp file and lea
   try {
     const source = join(dir, "file_keyring.json")
     writeFileSync(source, "ORIGINAL")
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     let tempPath
     let tempWasInTargetDir = false
     _setCopyDeps({
@@ -374,7 +374,7 @@ test("copyOriginalStoreOnce is idempotent: a second call after copied skips on t
   try {
     const source = join(dir, "file_keyring.json")
     writeFileSync(source, "ORIGINAL")
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     const first = await copyOriginalStoreOnce(target, { sourcePath: () => source })
     assert.deepEqual(first, { status: "copied" })
     const copied = readFileSync(target)
@@ -391,7 +391,7 @@ test("the seam: _setCopyDeps substitutes the fs deps and _setCopyDeps(undefined)
   const files = new Map()
   const calls = []
   const sourcePath = "C:/fake/original/file_keyring.json"
-  const targetPath = "C:/fake/work/file_keyring.work.json"
+  const targetPath = "C:/fake/alpha/file_keyring.alpha.json"
   files.set(sourcePath, Buffer.from("FAKE-ORIGINAL"))
   _setCopyDeps({
     sourcePath: () => sourcePath,
@@ -436,7 +436,7 @@ test("the seam: _setCopyDeps substitutes the fs deps and _setCopyDeps(undefined)
   try {
     const source = join(dir, "file_keyring.json")
     writeFileSync(source, "REAL-BYTES")
-    const target = join(dir, "file_keyring.work.json")
+    const target = join(dir, "file_keyring.alpha.json")
     const restored = await copyOriginalStoreOnce(target, { sourcePath: () => source })
     assert.deepEqual(restored, { status: "copied" }, "_setCopyDeps(undefined) restored the production fs")
     assert.equal(readFileSync(target, "utf8"), "REAL-BYTES")

@@ -120,19 +120,19 @@ test("resolveConfig() with an EMPTY accounts list also resolves zero accounts an
 
 test("resolveConfig() rejects a main own-property with the migration-naming error, never a silent strip", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Green", main: true }, { name: "Yellow" }] }),
+    () => resolveConfig({ accounts: [{ name: "Gamma", main: true }, { name: "Delta" }] }),
     (error) => error.message === REJECT_MAIN,
   )
   // Any main own-property is rejected, even main: false - the key itself is the legacy shape.
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Green", main: false }] }),
+    () => resolveConfig({ accounts: [{ name: "Gamma", main: false }] }),
     (error) => error.message === REJECT_MAIN,
   )
 })
 
 test("an unnamed entry fails LOUDLY with the migration-naming error", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Yellow" }, {}] }),
+    () => resolveConfig({ accounts: [{ name: "Delta" }, {}] }),
     (error) => error.message === UNNAMED_ENTRY,
   )
   assert.throws(
@@ -143,7 +143,7 @@ test("an unnamed entry fails LOUDLY with the migration-naming error", () => {
 
 test("the account name main is reserved and rejected at load time", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "main" }, { name: "Work" }] }),
+    () => resolveConfig({ accounts: [{ name: "main" }, { name: "Alpha" }] }),
     (error) => error.message === reservedNameError("main"),
   )
   // Mirrors the reserved auto namespace: the check runs on the derived slug, so any casing that slugs to main is rejected too.
@@ -154,44 +154,44 @@ test("the account name main is reserved and rejected at load time", () => {
 })
 
 test("resolveConfig() derives ids and credential files from account names", () => {
-  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe (Work)" }] })
+  const config = resolveConfig({ accounts: [{ name: "Mistral Vibe (Alpha)" }] })
   assert.equal(config.accounts.length, 1)
-  const [work] = config.accounts
-  assert.equal(work.id, "mistral-vibe-work", "a slug already starting with mistral-vibe is not double-prefixed")
-  assert.equal(work.namespace, "mistral-vibe-work")
+  const [alpha] = config.accounts
+  assert.equal(alpha.id, "mistral-vibe-alpha", "a slug already starting with mistral-vibe is not double-prefixed")
+  assert.equal(alpha.namespace, "mistral-vibe-alpha")
   assert.match(
-    work.credentials,
-    /[\\/]file_keyring\.mistral-vibe-work\.json$/,
+    alpha.credentials,
+    /[\\/]file_keyring\.mistral-vibe-alpha\.json$/,
     "credential file named by the slug, beside the original",
   )
-  assert.ok(work.credentials.includes(".vibe"), "the credential file lives in ~/.vibe")
+  assert.ok(alpha.credentials.includes(".vibe"), "the credential file lives in ~/.vibe")
 })
 
 test("resolveConfig() prefixes short account names for the provider id - and prepends NOTHING", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }] })
   assert.equal(config.accounts.length, 1, "exactly the configured entries, nothing prepended - every account is named")
-  const work = config.accounts[0]
-  assert.equal(work.id, "mistral-vibe-work")
-  assert.equal(work.namespace, "work")
-  assert.match(work.credentials, /file_keyring\.work\.json$/)
+  const alpha = config.accounts[0]
+  assert.equal(alpha.id, "mistral-vibe-alpha")
+  assert.equal(alpha.namespace, "alpha")
+  assert.match(alpha.credentials, /file_keyring\.alpha\.json$/)
 })
 
 // --- the normalized Account shape (all-named, no main field) ---
 
 test("the normalized Account shape: every account carries its namespace and its own credential store, no main field", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   assert.deepEqual(config.accounts, [
     {
-      name: "Green",
-      id: "mistral-vibe-green",
-      namespace: "green",
-      credentials: join(homedir(), ".vibe", "file_keyring.green.json"),
+      name: "Gamma",
+      id: "mistral-vibe-gamma",
+      namespace: "gamma",
+      credentials: join(homedir(), ".vibe", "file_keyring.gamma.json"),
     },
     {
-      name: "Yellow",
-      id: "mistral-vibe-yellow",
-      namespace: "yellow",
-      credentials: join(homedir(), ".vibe", "file_keyring.yellow.json"),
+      name: "Delta",
+      id: "mistral-vibe-delta",
+      namespace: "delta",
+      credentials: join(homedir(), ".vibe", "file_keyring.delta.json"),
     },
   ])
   for (const account of config.accounts) {
@@ -204,8 +204,8 @@ test("the normalized Account shape: every account carries its namespace and its 
 
 test("resolveConfig() rejects duplicate derived provider ids loudly", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Work" }, { name: "mistral vibe work" }] }),
-    (error) => /mistral-vibe-work/.test(error.message),
+    () => resolveConfig({ accounts: [{ name: "Alpha" }, { name: "mistral vibe alpha" }] }),
+    (error) => /mistral-vibe-alpha/.test(error.message),
   )
 })
 
@@ -222,25 +222,25 @@ test("AUTO_NAMESPACE is the reserved auto namespace", async () => {
 })
 
 test("the auto route is absent with exactly 1 resolved account", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }] })
   assert.equal(config.accounts.length, 1)
   assert.equal(config.auto, undefined)
 })
 
 test("the auto route appears with 2 resolved accounts, as the auto namespace", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }, { name: "Beta" }] })
   assert.deepEqual(config.auto, { namespace: "auto" })
   assert.equal(Object.isFrozen(config.auto), true)
 })
 
 test("the auto route stays present with 3 resolved accounts", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }, { name: "Gravity" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }, { name: "Beta" }, { name: "Epsilon" }] })
   assert.deepEqual(config.auto, { namespace: "auto" })
 })
 
 test("an account whose slug is auto is rejected loudly: the namespace is reserved for the auto route", () => {
   assert.throws(
-    () => resolveConfig({ accounts: [{ name: "Work" }, { name: "Auto" }] }),
+    () => resolveConfig({ accounts: [{ name: "Alpha" }, { name: "Auto" }] }),
     (error) => /reserved/.test(error.message) && /namespace "auto"/.test(error.message),
   )
   assert.throws(
@@ -250,14 +250,14 @@ test("an account whose slug is auto is rejected loudly: the namespace is reserve
 })
 
 test("an account literally named mistral-vibe-auto is allowed: its slug is not the reserved auto namespace", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "mistral-vibe-auto" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }, { name: "mistral-vibe-auto" }] })
   const named = config.accounts[1]
   assert.equal(named.id, "mistral-vibe-auto", "the id derivation keeps today's form")
   assert.equal(named.namespace, "mistral-vibe-auto")
 })
 
 test("the resolved config stays frozen with the auto route present", () => {
-  const config = resolveConfig({ accounts: [{ name: "Work" }, { name: "Personal" }] })
+  const config = resolveConfig({ accounts: [{ name: "Alpha" }, { name: "Beta" }] })
   assert.equal(Object.isFrozen(config), true)
   assert.throws(() => {
     "use strict"
@@ -272,13 +272,13 @@ test("the resolved config stays frozen with the auto route present", () => {
 // --- the routing helpers (all-named: the accounts-own-stores design, section 2) ---
 
 test("parseModelRef: the truth table (every account is named, no fallbacks)", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   const accounts = config.accounts
-  const yellow = accounts.find((account) => account.namespace === "yellow")
+  const delta = accounts.find((account) => account.namespace === "delta")
   // A named namespace head routes to that account, the tail is the raw id.
-  assert.deepEqual(parseModelRef("yellow/mistral-medium-3.5", accounts, config.auto), {
+  assert.deepEqual(parseModelRef("delta/mistral-medium-3.5", accounts, config.auto), {
     kind: "account",
-    account: yellow,
+    account: delta,
     rawId: "mistral-medium-3.5",
   })
   // The auto head with the auto route configured: the auto router.
@@ -287,37 +287,37 @@ test("parseModelRef: the truth table (every account is named, no fallbacks)", ()
     rawId: "mistral-medium-3.5",
   })
   // The split happens at the FIRST slash only; the tail is whatever follows.
-  assert.deepEqual(parseModelRef("yellow/a/b", accounts, config.auto), {
+  assert.deepEqual(parseModelRef("delta/a/b", accounts, config.auto), {
     kind: "account",
-    account: yellow,
+    account: delta,
     rawId: "a/b",
   })
 })
 
 test("parseModelRef: a no-slash reference fails LOUDLY naming the configured namespaces", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   assert.throws(
     () => parseModelRef("mistral-medium-3.5", config.accounts, config.auto),
-    (error) => error.message === unprefixedRefError("mistral-medium-3.5", "green, yellow"),
+    (error) => error.message === unprefixedRefError("mistral-medium-3.5", "gamma, delta"),
   )
 })
 
 test("parseModelRef: an unknown namespace head fails LOUDLY, never an auto-route and never a fallback", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   assert.throws(
     () => parseModelRef("ghost/mistral-medium-3.5", config.accounts, config.auto),
-    (error) => error.message === unknownNamespaceError("ghost/mistral-medium-3.5", "ghost", "green, yellow"),
+    (error) => error.message === unknownNamespaceError("ghost/mistral-medium-3.5", "ghost", "gamma, delta"),
   )
 })
 
 test("parseModelRef: the auto head without the auto route fails LOUDLY naming the account count", () => {
-  const two = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const two = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   // The route exists at 2+ accounts; a caller passing auto: undefined still gets the loud error.
   assert.throws(
     () => parseModelRef("auto/x", two.accounts, undefined),
     (error) => error.message === autoWithoutRouteError("auto/x", two.accounts),
   )
-  const one = resolveConfig({ accounts: [{ name: "Green" }] })
+  const one = resolveConfig({ accounts: [{ name: "Gamma" }] })
   assert.throws(
     () => parseModelRef("auto/x", one.accounts, one.auto),
     (error) => error.message === autoWithoutRouteError("auto/x", one.accounts),
@@ -337,15 +337,15 @@ test("parseModelRef against an EMPTY account list fails LOUDLY with the add-firs
 })
 
 test("namespacedModelId: EVERY account's id is namespace-prefixed, <slug>/<rawId>", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   for (const account of config.accounts) {
     assert.equal(namespacedModelId(account, "mistral-medium-3.5"), `${account.namespace}/mistral-medium-3.5`)
   }
-  assert.equal(namespacedModelId(config.accounts[0], "mistral-medium-3.5"), "green/mistral-medium-3.5")
+  assert.equal(namespacedModelId(config.accounts[0], "mistral-medium-3.5"), "gamma/mistral-medium-3.5")
 })
 
 test("namespacedModelId and parseModelRef round-trip for every account", () => {
-  const config = resolveConfig({ accounts: [{ name: "Green" }, { name: "Yellow" }] })
+  const config = resolveConfig({ accounts: [{ name: "Gamma" }, { name: "Delta" }] })
   for (const account of config.accounts) {
     const parsed = parseModelRef(namespacedModelId(account, "mistral-medium-3.5"), config.accounts, config.auto)
     assert.deepEqual(parsed, { kind: "account", account, rawId: "mistral-medium-3.5" })

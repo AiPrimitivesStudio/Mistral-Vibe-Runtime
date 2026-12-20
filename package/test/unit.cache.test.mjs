@@ -26,13 +26,13 @@ const capture = () => {
 test("every completion logs its account, model and token numbers", () => {
   const restore = capture()
   try {
-    observeCacheHit("mistral-vibe-green", "zai-glm-5-3", 1000, 900, 42)
+    observeCacheHit("mistral-vibe-gamma", "zai-glm-5-3", 1000, 900, 42)
   } finally {
     restore()
   }
   assert.equal(
     lines[0],
-    '[mistral-vibe/cache] account "mistral-vibe-green" model "zai-glm-5-3" input 1000 cached 900 (90% of input) output 42',
+    '[mistral-vibe/cache] account "mistral-vibe-gamma" model "zai-glm-5-3" input 1000 cached 900 (90% of input) output 42',
   )
 })
 
