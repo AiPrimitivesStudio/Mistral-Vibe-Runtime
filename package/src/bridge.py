@@ -467,6 +467,46 @@ def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _validated_window(index, entry):
+    """Validate one windows entry; raise ValueError naming the real cause.
+
+    Required: string name, finite amount, finite usage_percentage (the figures
+    the usage-limit outcome rule reads). Optional, type-checked when present
+    (matching the protocol's zod schema field for field): finite used, string
+    counts_for, boolean included, string-or-number resets_at. Anything else the
+    API might add stays out of the event. A malformed entry fails the WHOLE
+    event: a dropped at-limit window could fake headroom and clear the
+    usage-limited state wrongly, so no entry is ever silently dropped.
+    """
+    if not isinstance(entry, dict):
+        raise ValueError(f"Budget response windows[{index}] must be an object")
+    if not isinstance(entry.get("name"), str):
+        raise ValueError(f"Budget response windows[{index}] must have a string name")
+    if not _finite_number(entry.get("amount")):
+        raise ValueError(f"Budget response windows[{index}] must have a finite amount")
+    if not _finite_number(entry.get("usage_percentage")):
+        raise ValueError(f"Budget response windows[{index}] must have a finite usage_percentage")
+    window = {"name": entry["name"], "amount": entry["amount"], "usage_percentage": entry["usage_percentage"]}
+    if "used" in entry:
+        if not _finite_number(entry["used"]):
+            raise ValueError(f"Budget response windows[{index}] used must be a finite number")
+        window["used"] = entry["used"]
+    if "counts_for" in entry:
+        if not isinstance(entry["counts_for"], str):
+            raise ValueError(f"Budget response windows[{index}] counts_for must be a string")
+        window["counts_for"] = entry["counts_for"]
+    if "included" in entry:
+        if not isinstance(entry["included"], bool):
+            raise ValueError(f"Budget response windows[{index}] included must be a boolean")
+        window["included"] = entry["included"]
+    if "resets_at" in entry:
+        resets_at = entry["resets_at"]
+        if isinstance(resets_at, bool) or not isinstance(resets_at, (str, int, float)):
+            raise ValueError(f"Budget response windows[{index}] resets_at must be a string or number")
+        window["resets_at"] = resets_at
+    return window
+
+
 def budget_event(payload):
     """Validate one billing/budget payload into the bridge's budget event.
 
@@ -475,7 +515,10 @@ def budget_event(payload):
     budget figures must both be present and finite - a malformed response
     raises ValueError with the real cause instead of inventing a figure.
     currency and reset_at pass through verbatim when they are plain strings or
-    numbers; anything else the API might add stays out of the event.
+    numbers; anything else the API might add stays out of the event. The
+    windows array (the period-agnostic per-window figures) is validated
+    strictly and mapped verbatim when present: window names are carried, never
+    interpreted.
     """
     detail = payload.get("vibe_budget") or payload.get("api_budget") or {}
     usage = detail.get("usage_percentage")
@@ -488,6 +531,11 @@ def budget_event(payload):
     reset_at = detail.get("reset_at")
     if isinstance(reset_at, (str, int, float)) and not isinstance(reset_at, bool):
         event["reset_at"] = reset_at
+    windows = detail.get("windows")
+    if windows is not None:
+        if not isinstance(windows, list):
+            raise ValueError("Budget response windows must be an array")
+        event["windows"] = [_validated_window(index, entry) for index, entry in enumerate(windows)]
     return event
 
 

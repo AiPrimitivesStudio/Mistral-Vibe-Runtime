@@ -53,13 +53,30 @@ export const Event = z.discriminatedUnion("type", [
   }),
   // Terminal answer to a {"type": "budget"} request: the Vibe plan budget
   // snapshot (usage_percentage out of initial_budget), with currency and the
-  // reset instant passed through verbatim when the API provides them.
+  // reset instant passed through verbatim when the API provides them. The
+  // optional windows array carries the per-window figures (name, amount,
+  // usage_percentage required; used/counts_for/included/resets_at optional):
+  // absent in events from pre-windows bridges and stored events, so it stays
+  // optional; window names are carried verbatim, never interpreted.
   z.object({
     type: z.literal("budget"),
     usage_percentage: z.number(),
     initial_budget: z.number(),
     currency: z.string().optional(),
     reset_at: z.union([z.string(), z.number()]).optional(),
+    windows: z
+      .array(
+        z.object({
+          name: z.string(),
+          amount: z.number(),
+          usage_percentage: z.number(),
+          used: z.number().optional(),
+          counts_for: z.string().optional(),
+          included: z.boolean().optional(),
+          resets_at: z.union([z.string(), z.number()]).optional(),
+        }),
+      )
+      .optional(),
   }),
   z.object({
     type: z.literal("result"),

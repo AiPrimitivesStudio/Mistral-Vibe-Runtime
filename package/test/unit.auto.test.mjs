@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url"
 import {
   _setBudgetFetcher,
   autoState,
+  budgetShowsHeadroom,
   BUDGET_TTL_MS,
+  clearUsageLimited,
   createAutoRouter,
   DEFAULT_COOLDOWN_MS,
   FORCED_REEVALUATE_MS,
@@ -14,13 +16,14 @@ import {
   MAX_COOLDOWN_MS,
   MIN_COOLDOWN_MS,
   MISSING_MODEL_REFRESH_COOLDOWN_MS,
-  noteBudgetExhausted,
   noteRateLimit,
+  noteUsageLimited,
   RATE_LIMIT_WINDOW_MS,
   recordBudget,
   recordBudgetError,
   resetAutoState,
   selectAccount,
+  USAGE_LIMIT_PROBE_MS,
 } from "../src/auto.ts"
 
 // The auto provider's selection policy table (plan-auto-provider.md): ranking
@@ -257,6 +260,7 @@ test("the per-account store exposes exactly the fields the plan lists", () => {
   recordBudget("a", { remaining: 5 }, 1000)
   recordBudgetError("a", new Error("HTTP 403"), 1001)
   noteRateLimit("a", undefined, 1002)
+  noteUsageLimited("a", { message: "Vibe budget exhausted. Wait for your included usage to reset.", status: 402 }, 1003)
   const state = autoState("a")
   assert.deepEqual(Object.keys(state).sort(), [
     "budget",
@@ -265,6 +269,7 @@ test("the per-account store exposes exactly the fields the plan lists", () => {
     "cooldownUntil",
     "rateLimitCount",
     "rateLimitWindowStart",
+    "usageLimited",
   ])
   assert.deepEqual(state.budget, { remaining: 5, fetchedAt: 1000 }, "a failure keeps the last good budget")
   assert.deepEqual(state.budgetError, { message: "HTTP 403", at: 1001 })
@@ -272,6 +277,7 @@ test("the per-account store exposes exactly the fields the plan lists", () => {
   assert.equal(state.cooldownUntil, 1002 + DEFAULT_COOLDOWN_MS)
   assert.equal(state.rateLimitCount, 1)
   assert.equal(state.rateLimitWindowStart, 1002)
+  assert.ok(state.usageLimited, "the usage-limited entry is recorded on the same store")
 })
 
 test("an unread account reads as the empty state", () => {
@@ -282,6 +288,7 @@ test("an unread account reads as the empty state", () => {
   assert.equal(state.cooldownUntil, 0)
   assert.equal(state.rateLimitCount, 0)
   assert.equal(state.rateLimitWindowStart, 0)
+  assert.equal(state.usageLimited, undefined)
 })
 
 test("recordBudget stamps fetchedAt and optional resetAt/currency; a later success clears a stale budgetError", () => {
@@ -343,16 +350,409 @@ test("noteRateLimit counts 429s in a rolling 10-minute window", () => {
   assert.equal(autoState("a").rateLimitWindowStart, RATE_LIMIT_WINDOW_MS)
 })
 
-// --- 402 budget exhaustion ---
+// --- the usage-limited state (entry by observed error class, never a period name) ---
 
-test("noteBudgetExhausted overwrites a stale snapshot with remaining 0 and clears the error", () => {
+test("USAGE_LIMIT_PROBE_MS is the 60-minute hourly re-probe cadence", () => {
+  assert.equal(USAGE_LIMIT_PROBE_MS, 60 * 60 * 1000)
+})
+
+test("noteUsageLimited stores the verbatim message, status and the entry bookkeeping", () => {
+  noteUsageLimited("a", { message: "Vibe budget exhausted. Wait for your included usage to reset.", status: 402 }, 1000)
+  assert.deepEqual(autoState("a").usageLimited, {
+    message: "Vibe budget exhausted. Wait for your included usage to reset.",
+    status: 402,
+    at: 1000,
+    nextProbeAt: 1000 + USAGE_LIMIT_PROBE_MS,
+    probes: 0,
+  })
+})
+
+test("noteUsageLimited never touches the budget snapshot and sets no cooldown", () => {
   recordBudget("a", { remaining: 500 }, 100)
   recordBudgetError("a", new Error("HTTP 403 Forbidden"), 200)
-  noteBudgetExhausted("a", 300)
+  noteUsageLimited("a", { message: "limited", status: 402 }, 300)
   const state = autoState("a")
-  assert.deepEqual(state.budget, { remaining: 0, fetchedAt: 300 })
-  assert.equal(state.budgetError, undefined, "a live 402 supersedes a stale fetch error")
-  assert.equal(state.cooldownUntil, 0, "exhaustion is not a rate-limit cooldown")
+  assert.deepEqual(state.budget, { remaining: 500, fetchedAt: 100 }, "the state is NOT the remaining=0 fake")
+  assert.deepEqual(state.budgetError, { message: "HTTP 403 Forbidden", at: 200 }, "a stale fetch error is kept")
+  assert.equal(state.cooldownUntil, 0, "a usage limit is not a rate-limit cooldown")
+})
+
+test("a re-entry refreshes at/nextProbeAt, keeps the newest real message and restarts probes", () => {
+  noteUsageLimited("a", { message: "first real sentence", status: 402 }, 1000)
+  noteUsageLimited(
+    "a",
+    { message: "You've used your weekly included Vibe usage · resets Mon 09:00 UTC.", status: 402 },
+    5000,
+  )
+  const limited = autoState("a").usageLimited
+  assert.equal(limited.message, "You've used your weekly included Vibe usage · resets Mon 09:00 UTC.")
+  assert.equal(limited.status, 402)
+  assert.equal(limited.at, 5000)
+  assert.equal(limited.nextProbeAt, 5000 + USAGE_LIMIT_PROBE_MS)
+  assert.equal(limited.probes, 0)
+})
+
+test("clearUsageLimited clears the state and nothing else", () => {
+  recordBudget("a", { remaining: 5 }, 1000)
+  noteUsageLimited("a", { message: "limited", status: 402 }, 1000)
+  clearUsageLimited("a")
+  const state = autoState("a")
+  assert.equal(state.usageLimited, undefined)
+  assert.deepEqual(state.budget, { remaining: 5, fetchedAt: 1000 }, "the budget snapshot survives the clear")
+  clearUsageLimited("a")
+  assert.equal(autoState("a").usageLimited, undefined, "clearing an absent state is a no-op")
+})
+
+// --- the usage-limited state feeding selection, probe and binding (the design's D1 wiring) ---
+
+const limitedState = (over = {}) => ({
+  message: "Vibe budget exhausted. Wait for your included usage to reset.",
+  status: 402,
+  at: 1000,
+  nextProbeAt: 1000 + USAGE_LIMIT_PROBE_MS,
+  probes: 0,
+  ...over,
+})
+
+test("a usage-limited account is skipped when a viable sibling exists", () => {
+  const chosen = selectAccount(
+    [
+      input({ id: "limited", index: 0, budgetRemaining: 999, usageLimited: limitedState() }),
+      input({ id: "healthy", index: 1, budgetRemaining: 1 }),
+    ],
+    "m",
+    2000,
+  )
+  assert.equal(chosen.id, "healthy", "the limited account is skipped despite the bigger budget")
+})
+
+test("a cooling-and-limited mix serves the soonest-cooling non-limited one", () => {
+  const chosen = selectAccount(
+    [
+      input({
+        id: "limited-cooling",
+        index: 0,
+        budgetRemaining: 999,
+        cooldownUntil: 1500,
+        usageLimited: limitedState(),
+      }),
+      input({ id: "cooling-soon", index: 1, cooldownUntil: 2000, budgetRemaining: 5 }),
+      input({ id: "cooling-late", index: 2, cooldownUntil: 9000, budgetRemaining: 5 }),
+    ],
+    "m",
+    1000,
+  )
+  assert.equal(chosen.id, "cooling-soon", "the byCooldown fallback still serves, never a limited account")
+})
+
+test("all candidates usage-limited throws the design's exact composed error", () => {
+  const atWork = Date.UTC(2026, 11, 23, 20, 31, 7)
+  const atGravity = Date.UTC(2026, 11, 23, 20, 15, 2)
+  const now = atWork + 1_127_000 // = atGravity + 2_092_000: both probe durations land exactly
+  const workMessage = "Vibe budget exhausted. Wait for your included usage to reset."
+  const gravityMessage =
+    "You've used your weekly included Vibe usage · resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to keep going."
+  assert.throws(
+    () =>
+      selectAccount(
+        [
+          input({
+            id: "work",
+            index: 0,
+            usageLimited: limitedState({ at: atWork, nextProbeAt: atWork + USAGE_LIMIT_PROBE_MS }),
+          }),
+          input({
+            id: "gravity",
+            index: 1,
+            usageLimited: limitedState({
+              message: gravityMessage,
+              at: atGravity,
+              nextProbeAt: atGravity + USAGE_LIMIT_PROBE_MS,
+            }),
+          }),
+        ],
+        "mistral-large",
+        now,
+      ),
+    (error) =>
+      error.message ===
+      `All Mistral Vibe accounts are usage-limited for model "mistral-large" (mistral-vibe/auto/mistral-large): ` +
+        `account "work": ${workMessage} (status 402, observed 2026-12-23T20:31:07.000Z, hourly probe in 41m 13s); ` +
+        `account "gravity": ${gravityMessage} (status 402, observed 2026-12-23T20:15:02.000Z, hourly probe in 25m 8s)`,
+    "the error carries each account's verbatim recorded API sentence, status, observation time and probe duration",
+  )
+})
+
+test("the router skips a usage-limited account and serves the viable sibling", async () => {
+  recordBudget("mistral-vibe", { remaining: 999 }, baseNow)
+  recordBudget("mistral-vibe-alpha", { remaining: 1 }, baseNow)
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe"), account("mistral-vibe-alpha")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe-alpha", "inputs() maps the state into selection")
+})
+
+test("the router throws the honest all-limited error when every account is limited", async () => {
+  recordBudget("mistral-vibe", { remaining: 5 }, baseNow)
+  recordBudget("mistral-vibe-alpha", { remaining: 5 }, baseNow)
+  noteUsageLimited("mistral-vibe", { message: "first real sentence", status: 402 }, baseNow)
+  noteUsageLimited("mistral-vibe-alpha", { message: "second real sentence", status: 402 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe"), account("mistral-vibe-alpha")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  await assert.rejects(
+    router.select("m"),
+    (error) => error.message.includes("first real sentence") && error.message.includes("second real sentence"),
+    "no request is sent: the thrown error carries the recorded real texts",
+  )
+})
+
+// --- the hourly lazy probe (due-check inside refreshBudgets) ---
+
+test("refreshBudgets refetches a limited account only when the hourly probe is due", async () => {
+  recordBudget("mistral-vibe", { remaining: 5 }, 1000)
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  let nowMs = 2000
+  const fetches = []
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: (acct) => {
+      fetches.push(acct.id)
+      return Promise.resolve({ remaining: 7 })
+    },
+    now: () => nowMs,
+  })
+  await router.refreshBudgets()
+  assert.deepEqual(fetches, [], "a fresh-budget limited account is NOT refetched before the hour")
+  nowMs = 1000 + USAGE_LIMIT_PROBE_MS
+  await router.refreshBudgets()
+  assert.deepEqual(fetches, ["mistral-vibe"], "the lazy nextProbeAt due-check refetches the limited account")
+})
+
+test("refreshBudgets still refetches a limited account whose budget went stale (the TTL filter is unchanged)", async () => {
+  recordBudget("mistral-vibe", { remaining: 5 }, 1000)
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  const fetches = []
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: (acct) => {
+      fetches.push(acct.id)
+      return Promise.resolve({ remaining: 7 })
+    },
+    now: () => 1000 + BUDGET_TTL_MS,
+  })
+  await router.refreshBudgets()
+  assert.deepEqual(fetches, ["mistral-vibe"], "staleness still refetches even before the probe is due")
+})
+
+// --- the probe outcome truth table (pure) ---
+
+test("budgetShowsHeadroom: every reported figure below its limit lifts; anything at or over keeps", () => {
+  // windows all below 100 with used under amount: headroom.
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 256.02,
+      windows: [{ name: "month", amount: 300, usage_percentage: 14.66, used: 43.98 }],
+    }),
+    true,
+  )
+  // multiple windows, all below: headroom.
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 256.02,
+      windows: [
+        { name: "month", amount: 300, usage_percentage: 14.66, used: 43.98 },
+        { name: "week", amount: 50, usage_percentage: 61.2, used: 30.6 },
+      ],
+    }),
+    true,
+  )
+  // any window at 100: no headroom.
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 0,
+      windows: [
+        { name: "month", amount: 300, usage_percentage: 14.66, used: 43.98 },
+        { name: "week", amount: 50, usage_percentage: 100 },
+      ],
+    }),
+    false,
+  )
+  // any window over 100: no headroom.
+  assert.equal(
+    budgetShowsHeadroom({ remaining: 0, windows: [{ name: "week", amount: 50, usage_percentage: 100.4 }] }),
+    false,
+  )
+  // used >= amount keeps even when the percentage is below 100.
+  assert.equal(
+    budgetShowsHeadroom({ remaining: 19.4, windows: [{ name: "week", amount: 50, usage_percentage: 61.2, used: 50 }] }),
+    false,
+  )
+  // used under amount with the percentage below 100: headroom.
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 19.4,
+      windows: [{ name: "week", amount: 50, usage_percentage: 61.2, used: 30.6 }],
+    }),
+    true,
+  )
+  // a window without used reads only its percentage.
+  assert.equal(
+    budgetShowsHeadroom({ remaining: 5, windows: [{ name: "week", amount: 50, usage_percentage: 99.9 }] }),
+    true,
+  )
+  assert.equal(
+    budgetShowsHeadroom({ remaining: 5, windows: [{ name: "week", amount: 50, usage_percentage: 100 }] }),
+    false,
+  )
+  // no windows: the top-level figure decides (remaining > 0 means usage below 100).
+  assert.equal(budgetShowsHeadroom({ remaining: 0.01 }), true)
+  assert.equal(budgetShowsHeadroom({ remaining: 0 }), false)
+})
+
+// --- the probe outcome applied on fetch completion ---
+
+test("the probe outcome: LIFTED clears the state when every window shows headroom", async () => {
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: () =>
+      Promise.resolve({ remaining: 19.4, windows: [{ name: "week", amount: 50, usage_percentage: 61.2, used: 30.6 }] }),
+    now: () => 1000 + USAGE_LIMIT_PROBE_MS,
+  })
+  await router.refreshBudgets()
+  assert.equal(autoState("mistral-vibe").usageLimited, undefined, "the freshest data says the usage lifted")
+})
+
+test("the probe outcome: a no-windows payload lifts on the top-level figure", async () => {
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: () => Promise.resolve({ remaining: 5 }),
+    now: () => 1000 + USAGE_LIMIT_PROBE_MS,
+  })
+  await router.refreshBudgets()
+  assert.equal(
+    autoState("mistral-vibe").usageLimited,
+    undefined,
+    "the legacy single-figure shape lifts on remaining > 0",
+  )
+})
+
+test("the probe outcome: STILL LIMITED keeps the state and advances the probe bookkeeping", async () => {
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  const nowMs = 1000 + USAGE_LIMIT_PROBE_MS
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: () =>
+      Promise.resolve({ remaining: 0, windows: [{ name: "week", amount: 50, usage_percentage: 100, used: 50 }] }),
+    now: () => nowMs,
+  })
+  await router.refreshBudgets()
+  const limited = autoState("mistral-vibe").usageLimited
+  assert.ok(limited, "a window at its limit keeps the state")
+  assert.equal(
+    limited.message,
+    "Vibe budget exhausted.",
+    "the entry message is kept: the payload carries no error text",
+  )
+  assert.equal(limited.status, 402)
+  assert.equal(limited.at, 1000, "at stays the observation time of the real error")
+  assert.equal(limited.probes, 1, "the probe count is honest")
+  assert.equal(limited.nextProbeAt, nowMs + USAGE_LIMIT_PROBE_MS, "the next probe is due an hour after this one")
+})
+
+test("the probe outcome: PROBE FAILED keeps the state and records the fresh real cause", async () => {
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, 1000)
+  const nowMs = 1000 + USAGE_LIMIT_PROBE_MS
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: () => Promise.reject(Object.assign(new Error("HTTP 503 Service Unavailable"), { statusCode: 503 })),
+    now: () => nowMs,
+  })
+  await withWarnings(async (warnings) => {
+    await router.refreshBudgets()
+    const limited = autoState("mistral-vibe").usageLimited
+    assert.ok(limited, "a failed probe keeps the state")
+    assert.equal(limited.probes, 1)
+    assert.equal(limited.nextProbeAt, nowMs + USAGE_LIMIT_PROBE_MS)
+    assert.equal(limited.message, "Vibe budget exhausted.", "the entry message is kept")
+    assert.deepEqual(
+      autoState("mistral-vibe").budgetError,
+      { message: "HTTP 503 Service Unavailable", status: 503, at: nowMs },
+      "recordBudgetError keeps its never-mask behavior",
+    )
+    assert.ok(
+      warnings.some((line) => line.includes("503")),
+      "the fresh real cause is warned",
+    )
+  })
+})
+
+test("a budget fetch that fails with a 402 enters the usage-limited state with the same real cause", async () => {
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe")],
+    hasModel: () => true,
+    fetchBudget: () =>
+      Promise.reject(
+        Object.assign(new Error("Vibe budget exhausted. Wait for your included usage to reset."), { statusCode: 402 }),
+      ),
+    now: () => 1000,
+  })
+  await withWarnings(async () => {
+    await router.refreshBudgets()
+    const limited = autoState("mistral-vibe").usageLimited
+    assert.ok(limited, "the budget-fetch 402 enters the state")
+    assert.equal(limited.message, "Vibe budget exhausted. Wait for your included usage to reset.")
+    assert.equal(limited.status, 402)
+    assert.equal(limited.at, 1000)
+    assert.equal(limited.nextProbeAt, 1000 + USAGE_LIMIT_PROBE_MS)
+    assert.equal(limited.probes, 0, "a fresh entry restarts the probe count")
+    assert.deepEqual(
+      autoState("mistral-vibe").budgetError,
+      { message: "Vibe budget exhausted. Wait for your included usage to reset.", status: 402, at: 1000 },
+      "recordBudgetError still records the same real cause (never-mask unchanged)",
+    )
+  })
+})
+
+// --- the sticky binding's limited trigger ---
+
+test("a bound account that becomes usage-limited re-evaluates and the healthy sibling serves", async () => {
+  recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
+  recordBudget("mistral-vibe-alpha", { remaining: 10 }, baseNow)
+  const router = createAutoRouter({
+    accounts: [account("mistral-vibe"), account("mistral-vibe-alpha")],
+    hasModel: () => true,
+    fetchBudget: () => {
+      throw new Error("must not fetch: both budgets are fresh")
+    },
+    now: () => baseNow,
+  })
+  assert.equal((await router.select("m")).id, "mistral-vibe", "the leader binds on the first select")
+  noteUsageLimited("mistral-vibe", { message: "Vibe budget exhausted.", status: 402 }, baseNow)
+  assert.equal(
+    (await router.select("m")).id,
+    "mistral-vibe-alpha",
+    "the bound-account-limited trigger re-evaluates on the next select and the healthy sibling serves",
+  )
 })
 
 test("selectAccount ranks an exhausted account below a funded one but never refuses it", () => {
@@ -366,26 +766,11 @@ test("selectAccount ranks an exhausted account below a funded one but never refu
   assert.equal(only.id, "exhausted", "never-mask: with only exhausted candidates the real 402 still surfaces")
 })
 
-test("a live 402 steers the next auto selection to a funded account", async () => {
-  recordBudget("mistral-vibe", { remaining: 500 }, 0)
-  recordBudget("mistral-vibe-alpha", { remaining: 10 }, 0)
-  noteBudgetExhausted("mistral-vibe", 1000)
-  const router = createAutoRouter({
-    accounts: [account("mistral-vibe"), account("mistral-vibe-alpha")],
-    hasModel: () => true,
-    fetchBudget: () => {
-      throw new Error("must not fetch: both budgets are fresh")
-    },
-    now: () => 2000,
-  })
-  const chosen = await router.select("m")
-  assert.equal(chosen.id, "mistral-vibe-alpha", "the account that just 402'd sorts lowest immediately")
-})
-
-test("resetAutoState wipes budgets, errors, failures, cooldowns, windows and in-flight fetches", async () => {
+test("resetAutoState wipes budgets, errors, failures, cooldowns, usage-limited state and in-flight fetches", async () => {
   recordBudget("a", { remaining: 5 }, 1000)
   recordBudgetError("a", new Error("HTTP 500"), 1000)
   noteRateLimit("a", undefined, 1000)
+  noteUsageLimited("a", { message: "limited", status: 402 }, 1000)
   resetAutoState()
   const state = autoState("a")
   assert.equal(state.budget, undefined)
@@ -394,6 +779,7 @@ test("resetAutoState wipes budgets, errors, failures, cooldowns, windows and in-
   assert.equal(state.cooldownUntil, 0)
   assert.equal(state.rateLimitCount, 0)
   assert.equal(state.rateLimitWindowStart, 0)
+  assert.equal(state.usageLimited, undefined, "the usage-limited state is in-process truth, wiped with the rest")
 
   // The wiped in-flight map must not dedupe across the reset.
   const d = deferred()
@@ -617,7 +1003,7 @@ test("the forced 24h re-evaluation rebinds even under continuous use", async () 
   assert.equal((await router.select("m")).id, "mistral-vibe-alpha", "the forced window rebinds to the fresh leader")
 })
 
-test("a live 402 swaps the binding to the funded account", async () => {
+test("a payload-zero budget on the bound account swaps the binding to the funded account", async () => {
   recordBudget("mistral-vibe", { remaining: 500 }, baseNow)
   recordBudget("mistral-vibe-alpha", { remaining: 10 }, baseNow)
   const router = createAutoRouter({
@@ -629,11 +1015,11 @@ test("a live 402 swaps the binding to the funded account", async () => {
     now: () => baseNow,
   })
   assert.equal((await router.select("m")).id, "mistral-vibe")
-  noteBudgetExhausted("mistral-vibe", baseNow)
+  recordBudget("mistral-vibe", { remaining: 0 }, baseNow)
   assert.equal(
     (await router.select("m")).id,
     "mistral-vibe-alpha",
-    "a 402-recorded zero budget re-evaluates and swaps to the funded account",
+    "a genuinely-zero figure from the payload re-evaluates and swaps to the funded account",
   )
 })
 
@@ -774,6 +1160,40 @@ test("without a refreshCatalogs callback the no-model error surfaces immediately
 })
 
 // --- the module budget-fetcher seam ---
+
+test("recordBudget stores the fetch's windows array (via the _setBudgetFetcher seam)", async () => {
+  _setBudgetFetcher(async () => ({
+    remaining: 256.02,
+    windows: [
+      {
+        name: "month",
+        amount: 300,
+        used: 43.98,
+        usage_percentage: 14.66,
+        resets_at: "2026-12-26T00:00:00Z",
+      },
+    ],
+  }))
+  try {
+    const router = createAutoRouter({
+      accounts: [account("mistral-vibe")],
+      hasModel: () => true,
+      now: () => 1000,
+    })
+    await router.select("m")
+    assert.deepEqual(autoState("mistral-vibe").budget, {
+      remaining: 256.02,
+      fetchedAt: 1000,
+      windows: [
+        { name: "month", amount: 300, used: 43.98, usage_percentage: 14.66, resets_at: "2026-12-26T00:00:00Z" },
+      ],
+    })
+  } finally {
+    _setBudgetFetcher(undefined)
+  }
+  recordBudget("b", { remaining: 5 }, 1000)
+  assert.equal(autoState("b").budget.windows, undefined, "a fetch without windows stores none")
+})
 
 test("_setBudgetFetcher substitutes the module budget fetcher; undefined restores it", async () => {
   const fetches = []

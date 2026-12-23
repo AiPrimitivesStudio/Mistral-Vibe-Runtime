@@ -87,6 +87,90 @@ test("error event header values must be strings", () => {
   )
 })
 
+test("budget event carries the optional windows array; malformed window entries fail the parse", () => {
+  const window = {
+    name: "month",
+    counts_for: "customer",
+    amount: 300,
+    used: 43.98,
+    usage_percentage: 14.66,
+    included: true,
+    resets_at: "2026-12-26T00:00:00Z",
+  }
+  const withWindows = Event.parse({ type: "budget", usage_percentage: 14.66, initial_budget: 300, windows: [window] })
+  assert.equal(withWindows.type, "budget")
+  assert.deepEqual(withWindows.windows, [window], "valid windows parse through verbatim")
+  // The minimal window: only the required three fields.
+  const minimal = Event.parse({
+    type: "budget",
+    usage_percentage: 1,
+    initial_budget: 2,
+    windows: [{ name: "week", amount: 50, usage_percentage: 5 }],
+  })
+  assert.deepEqual(minimal.windows, [{ name: "week", amount: 50, usage_percentage: 5 }])
+  // Without windows the event still parses: pre-windows bridges and stored events.
+  assert.equal(Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2 }).windows, undefined)
+  // Malformed variants fail the parse (strict, never a silent drop).
+  assert.equal(
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, windows: "month" }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ amount: 50, usage_percentage: 5 }],
+    }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ name: "w", amount: "50", usage_percentage: 5 }],
+    }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ name: "w", amount: 50, usage_percentage: "5" }],
+    }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ name: "w", amount: 50, usage_percentage: 5, used: "44" }],
+    }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ name: "w", amount: 50, usage_percentage: 5, included: "yes" }],
+    }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({
+      type: "budget",
+      usage_percentage: 1,
+      initial_budget: 2,
+      windows: [{ name: "w", amount: 50, usage_percentage: 5, resets_at: true }],
+    }).success,
+    false,
+  )
+})
+
 test("Event parses the terminal budget event with optional fields", () => {
   const budget = Event.parse({ type: "budget", usage_percentage: 42.5, initial_budget: 10 })
   assert.equal(budget.type, "budget")
