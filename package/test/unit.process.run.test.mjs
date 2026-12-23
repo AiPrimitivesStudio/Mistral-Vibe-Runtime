@@ -13,7 +13,8 @@ process.env.FAKE_BRIDGE_WARM_PID_FILE = join(tmpdir(), `fake-bridge-warm-${proce
 
 const { vibePython, rmTree } = await import("./helpers.mjs")
 const { resolveConfig } = await import("../src/config.ts")
-const { autoState, recordBudget, resetAutoState } = await import("../src/auto.ts")
+const { autoState, noteUsageLimited, recordBudget, resetAutoState, USAGE_LIMIT_PROBE_MS } =
+  await import("../src/auto.ts")
 
 const { run, python, configure, shutdown, environment } = await import("../src/process.ts")
 configure({
@@ -136,6 +137,46 @@ test("run() rejects a rate-limited call with the forwarded headers on the APICal
   )
 })
 
+test("a 402 error event puts only the serving account into the usage-limited state", async () => {
+  resetAutoState()
+  const stamped = Date.now() - 1000
+  recordBudget("mistral-vibe-a", { remaining: 500 }, stamped)
+  const before = Date.now()
+  await assert.rejects(
+    run(generate("bridge-error"), collect().emit, new AbortController().signal, accountA),
+    (error) => APICallError.isInstance(error) && error.statusCode === 402,
+  )
+  const a = autoState("mistral-vibe-a")
+  const limited = a.usageLimited
+  assert.ok(limited, "the live 402 enters the usage-limited state")
+  assert.equal(limited.message, "boom from fake bridge", "the state carries the API's own sentence verbatim")
+  assert.equal(limited.status, 402)
+  assert.ok(limited.at >= before && limited.at <= Date.now(), "at is the observation time")
+  assert.equal(limited.nextProbeAt, limited.at + USAGE_LIMIT_PROBE_MS, "the hourly probe is due an hour after entry")
+  assert.equal(limited.probes, 0)
+  assert.deepEqual(a.budget, { remaining: 500, fetchedAt: stamped }, "the budget snapshot is NOT overwritten")
+  assert.equal(a.cooldownUntil, 0, "a usage limit is not a rate-limit cooldown")
+  assert.equal(autoState("mistral-vibe-b").usageLimited, undefined, "account B must stay untouched")
+})
+
+test("a result event clears the serving account's usage-limited state", async () => {
+  resetAutoState()
+  noteUsageLimited("mistral-vibe-a", { message: "Vibe budget exhausted.", status: 402 }, Date.now() - 60_000)
+  const { events, emit } = collect()
+  await run(generate("stream"), emit, new AbortController().signal, accountA)
+  assert.equal(events.at(-1).type, "result")
+  assert.equal(
+    autoState("mistral-vibe-a").usageLimited,
+    undefined,
+    "a served completion is proof the account is not limited",
+  )
+  assert.equal(
+    autoState("mistral-vibe-b").usageLimited,
+    undefined,
+    "the clear touches only the account that served the result",
+  )
+})
+
 test("a 429 error event puts only the serving account into cooldown", async () => {
   resetAutoState()
   const before = Date.now()
@@ -149,6 +190,7 @@ test("a 429 error event puts only the serving account into cooldown", async () =
   // at most 15 minutes by noteRateLimit.
   assert.ok(a.cooldownUntil <= before + 15_000)
   assert.equal(a.rateLimitCount, 1, "the 429 enters A's rolling window")
+  assert.equal(a.usageLimited, undefined, "a 429 is rate limiting, NOT a usage limit: no state entry")
   assert.equal(autoState("mistral-vibe-b").cooldownUntil, 0, "account B must stay cooldown-free")
 })
 
@@ -171,26 +213,13 @@ test("run() without an account rejects: the account is REQUIRED, no default key 
   assert.equal(autoState("default").cooldownUntil, 0, "no 'default' cooldown key is recorded")
 })
 
-test("a 402 error event marks only the serving account's budget exhausted", async () => {
-  resetAutoState()
-  recordBudget("mistral-vibe-a", { remaining: 500 }, Date.now() - 1000)
-  await assert.rejects(
-    run(generate("bridge-error"), collect().emit, new AbortController().signal, accountA),
-    (error) => APICallError.isInstance(error) && error.statusCode === 402,
-  )
-  const a = autoState("mistral-vibe-a")
-  assert.equal(a.budget?.remaining, 0, "the live 402 overwrites the stale snapshot")
-  assert.equal(a.cooldownUntil, 0, "exhaustion is not a rate-limit cooldown")
-  assert.equal(autoState("mistral-vibe-b").budget, undefined, "account B must stay untouched")
-})
-
-test("run() without an account rejects and records no exhaustion (no default budget key) (402)", async () => {
+test("run() without an account rejects and records no usage limit (no default state key) (402)", async () => {
   resetAutoState()
   await assert.rejects(
     run(generate("bridge-error"), collect().emit, new AbortController().signal),
     "the keyless run is the missing-account programming error, never a default account",
   )
-  assert.equal(autoState("default").budget, undefined, "no 'default' exhaustion key is recorded")
+  assert.equal(autoState("default").usageLimited, undefined, "no 'default' usage-limit key is recorded")
 })
 
 test("a result event logs the completion's cache numbers with the serving account", async () => {

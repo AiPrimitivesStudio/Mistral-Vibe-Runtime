@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { StringDecoder } from "node:string_decoder"
 import { APICallError } from "@ai-sdk/provider"
 import { observeCacheHit } from "./cache.js"
-import { noteBudgetExhausted, noteRateLimit } from "./auto.js"
+import { clearUsageLimited, noteRateLimit, noteUsageLimited } from "./auto.js"
 import { resolveConfig, type Account, type ResolvedConfig } from "./config.js"
 import { Event } from "./protocol.js"
 import {
@@ -437,11 +437,14 @@ export async function run(request: object, emit: (event: Event) => void, signal:
               // steer away - keyed exactly like the warm pool's accountKey.
               if (event.status === 429) noteRateLimit(account.id, event.headers)
               // 402 observation: every completion on this bridge is plan-billed,
-              // so a 402 is that account's Vibe plan budget exhausted right now.
-              // Record it (auto.ts) so the next auto selection steers to a funded
-              // account immediately instead of re-hitting the same 402 on stale
-              // budget data; the real error still surfaces to the user unmasked.
-              else if (event.status === 402) noteBudgetExhausted(account.id)
+              // so a 402 is that account's usage limit refusing payment right now.
+              // The state carries the API's own sentence verbatim plus the hourly
+              // re-probe schedule (auto.ts) so auto selection can steer to a
+              // funded account and re-probe lazily; the real error still surfaces
+              // to the user unmasked. The budget snapshot is deliberately NOT
+              // touched: a fake remaining=0 got overwritten by the next TTL
+              // refresh (the ping-pong bug).
+              else if (event.status === 402) noteUsageLimited(account.id, { message: event.message, status: 402 })
               throw event.status === undefined
                 ? new Error(event.message)
                 : new APICallError({
@@ -463,7 +466,10 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                     isRetryable: event.status === 408 || event.status === 429 || event.status >= 500,
                   })
             }
-            if (event.type === "result")
+            if (event.type === "result") {
+              // A served completion is proof the account is not usage-limited:
+              // the state lifts on the result (never-mask observation exits).
+              clearUsageLimited(account.id)
               // Cache observation (pure logging): every completion's prompt-cache
               // numbers land in the server log - reset detection included - so
               // cache resets are identifiable from the logs. Never a selection
@@ -475,6 +481,7 @@ export async function run(request: object, emit: (event: Event) => void, signal:
                 event.usage.cached_input_tokens,
                 event.usage.output_tokens,
               )
+            }
             terminal = event.type === "catalog" || event.type === "result" || event.type === "budget"
             emitted += 1
             emit(event)

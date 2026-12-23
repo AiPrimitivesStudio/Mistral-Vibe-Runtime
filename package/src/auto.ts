@@ -12,12 +12,36 @@ import type { Account } from "./config.js"
 // budget is just the lowest priority. The no-model selection error names the
 // model and every configured account.
 
+/** One per-window budget figure from the payload's windows array (names verbatim, never interpreted). */
+export interface BudgetWindow {
+  name: string
+  amount: number
+  usage_percentage: number
+  used?: number
+  resets_at?: string | number
+}
+
 /** One account's budget snapshot as recorded from a successful fetch. */
 export interface AutoBudget {
   remaining: number
   fetchedAt: number
   resetAt?: number
   currency?: string
+  windows?: ReadonlyArray<BudgetWindow>
+}
+
+/** The usage-limited state: entered by an observed usage-limit error class (never a period name). */
+export interface UsageLimited {
+  /** The real API error text, verbatim (never masked, never reworded). */
+  message: string
+  /** The HTTP status that entered the state (402 today; whatever class the API uses tomorrow). */
+  status: number
+  /** When the error was observed (epoch ms). */
+  at: number
+  /** When the hourly re-probe is due (epoch ms; lazy, no timers). */
+  nextProbeAt: number
+  /** How many re-probes have run since entry (honest rendering). */
+  probes: number
 }
 
 /** The real cause of a failed budget fetch (never masked). */
@@ -35,6 +59,7 @@ export interface AutoAccountState {
   cooldownUntil: number
   rateLimitCount: number
   rateLimitWindowStart: number
+  usageLimited?: UsageLimited
 }
 
 /** The per-account snapshot selectAccount ranks. */
@@ -51,10 +76,14 @@ export interface SelectInput {
   cooldownUntil: number
   /** 429s within the rolling window. */
   rateLimitCount: number
+  /** The usage-limited state; defined means the account is skipped (never silently dropped). */
+  usageLimited?: UsageLimited
 }
 
 /** The lazy budget refresh cadence: an older snapshot is refreshed on selection. */
 export const BUDGET_TTL_MS = 5 * 60 * 1000
+/** The hourly usage-limit re-probe cadence: nextProbeAt is evaluated lazily wherever refreshBudgets already runs. */
+export const USAGE_LIMIT_PROBE_MS = 60 * 60 * 1000
 /** The rolling window that counts recent 429s per account. */
 export const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000
 /** Cooldown floor. */
@@ -93,6 +122,7 @@ const emptyState = (): AutoAccountState => ({
   cooldownUntil: 0,
   rateLimitCount: 0,
   rateLimitWindowStart: 0,
+  usageLimited: undefined,
 })
 
 const EMPTY_STATE: Readonly<AutoAccountState> = Object.freeze(emptyState())
@@ -124,6 +154,7 @@ export interface BudgetFetch {
   remaining: number
   resetAt?: number
   currency?: string
+  windows?: ReadonlyArray<BudgetWindow>
 }
 
 export type BudgetFetcher = (account: Account) => Promise<BudgetFetch>
@@ -143,8 +174,43 @@ export function recordBudget(accountId: string, budget: BudgetFetch, now: number
     fetchedAt: now,
     ...(budget.resetAt !== undefined && { resetAt: budget.resetAt }),
     ...(budget.currency !== undefined && { currency: budget.currency }),
+    ...(budget.windows !== undefined && { windows: budget.windows }),
   }
   delete state.budgetError
+}
+
+/**
+ * The probe outcome rule over a fresh fetch (pure, testable offline): true
+ * when every reported figure shows headroom (LIFTED), false when some figure
+ * is at or over its limit (STILL LIMITED). Windows are read when present;
+ * the legacy single-figure shape reads the top-level remaining (> 0 means
+ * usage below 100). No time is read, no period is inferred, no window name is
+ * interpreted: usage lifted because the freshest data says so.
+ */
+export function budgetShowsHeadroom(fetch: BudgetFetch): boolean {
+  const windows = fetch.windows ?? []
+  if (windows.length > 0) {
+    return windows.every(
+      (window) => window.usage_percentage < 100 && !(window.used !== undefined && window.used >= window.amount),
+    )
+  }
+  return fetch.remaining > 0
+}
+
+/**
+ * STILL LIMITED / PROBE FAILED bookkeeping: the state stays, probes += 1 and
+ * nextProbeAt advances by the hourly cadence; the entry message and at are
+ * kept (the API's own sentence is the truth the state carries; a failed probe
+ * adds no new one). A no-op for accounts that are not limited.
+ */
+function keepUsageLimited(accountId: string, now: number): void {
+  const state = stateFor(accountId)
+  if (state.usageLimited === undefined) return
+  state.usageLimited = {
+    ...state.usageLimited,
+    probes: state.usageLimited.probes + 1,
+    nextProbeAt: now + USAGE_LIMIT_PROBE_MS,
+  }
 }
 
 const statusOf = (error: unknown): number | undefined => {
@@ -202,19 +268,34 @@ export function noteRateLimit(
 }
 
 /**
- * Record a live 402 from the account that served it. On this bridge every
- * completion is plan-billed (call_source "vibe_code"), so a 402 means that
- * account's Vibe plan budget is exhausted right now: the snapshot is
- * overwritten (a live answer supersedes any stale fetch or error) so the
- * account sorts lowest on the very next selection instead of being re-picked
- * on stale data. Exhaustion is not a refusal and not a rate limit: no
- * cooldown is set, and when every account is exhausted the real 402 still
- * surfaces to the user (never masked).
+ * Record a live usage-limit-class error (402 today) from the account that
+ * served it: the state carries the API's own sentence verbatim, the observed
+ * status and the hourly re-probe schedule. The budget snapshot is NOT touched
+ * (overwriting it with a fake remaining=0 was the ping-pong bug: the next TTL
+ * refresh restored the positive figure and rotated the limited account back
+ * in), no cooldown is set (a usage limit is not a rate limit), and the real
+ * error still surfaces to the user unmasked. A re-entry refreshes at and
+ * nextProbeAt and keeps the newest real message.
  */
-export function noteBudgetExhausted(accountId: string, now: number = Date.now()): void {
+export function noteUsageLimited(
+  accountId: string,
+  cause: { message: string; status: number },
+  now: number = Date.now(),
+): void {
   const state = stateFor(accountId)
-  state.budget = { remaining: 0, fetchedAt: now }
-  delete state.budgetError
+  state.usageLimited = {
+    message: cause.message,
+    status: cause.status,
+    at: now,
+    nextProbeAt: now + USAGE_LIMIT_PROBE_MS,
+    probes: 0,
+  }
+}
+
+/** Clear the usage-limited state (a served completion or an observed lift is proof the account is not limited). */
+export function clearUsageLimited(accountId: string): void {
+  const state = stateFor(accountId)
+  delete state.usageLimited
 }
 
 // --- the selection policy (pure) ---
@@ -226,15 +307,32 @@ const byBudget = (a: SelectInput, b: SelectInput): number =>
 
 const byCooldown = (a: SelectInput, b: SelectInput): number => a.cooldownUntil - b.cooldownUntil || a.index - b.index
 
+/** The duration style the user-visible surfaces render ("41m 13s", "2d 4h" style hours/minutes/seconds). */
+const formatDuration = (ms: number): string => {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  if (hours > 0) return `${hours}h ${minutes}m`
+  if (minutes > 0) return `${minutes}m ${seconds}s`
+  return `${seconds}s`
+}
+
 /**
  * The pure selection policy: rank by remaining budget (undefined last, as
  * -Infinity), then recent 429s asc, then config order (the account earlier
  * in the configured accounts array wins full ties - there is no privileged
- * account).
- * Accounts in a 429 cooldown are skipped whenever another viable account
- * exists; when none is viable the soonest cooldown still serves - a recurring
- * real 429 surfaces unmasked. An exhausted (<= 0) budget stays eligible and
- * sorts lowest, so a real 402 surfaces to the user.
+ * account). Accounts in a 429 cooldown are skipped whenever another viable
+ * account exists; when none is viable the soonest cooldown still serves - a
+ * recurring real 429 surfaces unmasked. A usage-limited account is NEVER
+ * served silently: it is skipped when a viable sibling exists, excluded from
+ * the cooldown fallback, and when every candidate that offers the model is
+ * limited the honest all-limited error is thrown, carrying each account's
+ * verbatim recorded API sentence, its status, when it was observed and its
+ * probe cadence (never-mask by construction: the state's message IS the
+ * API's text; no doomed request is sent to learn what the state already
+ * records). An exhausted (<= 0) budget stays eligible and sorts lowest, so
+ * a genuinely-zero payload figure still surfaces as a real 402.
  */
 export function selectAccount(inputs: readonly SelectInput[], modelId: string, now: number): SelectInput {
   const candidates = inputs.filter((input) => input.hasModel)
@@ -243,9 +341,24 @@ export function selectAccount(inputs: readonly SelectInput[], modelId: string, n
       `No configured Mistral Vibe account offers model "${modelId}" for the auto route (mistral-vibe/auto/${modelId}). ` +
         `Configured accounts: ${inputs.map((input) => input.id).join(", ")}.`,
     )
-  const viable = candidates.filter((input) => input.cooldownUntil <= now)
-  const pool = viable.length > 0 ? [...viable].sort(byBudget) : [...candidates].sort(byCooldown)
-  return pool[0]
+  const viable = candidates.filter((input) => input.cooldownUntil <= now && input.usageLimited === undefined)
+  if (viable.length > 0) return [...viable].sort(byBudget)[0]
+  const cooling = candidates.filter((input) => input.usageLimited === undefined)
+  if (cooling.length > 0) return [...cooling].sort(byCooldown)[0]
+  const limited = candidates.filter(
+    (candidate): candidate is SelectInput & { usageLimited: UsageLimited } => candidate.usageLimited !== undefined,
+  )
+  throw new Error(
+    `All Mistral Vibe accounts are usage-limited for model "${modelId}" (mistral-vibe/auto/${modelId}): ` +
+      limited
+        .map(
+          (candidate) =>
+            `account "${candidate.id}": ${candidate.usageLimited.message} (status ${candidate.usageLimited.status}, ` +
+            `observed ${new Date(candidate.usageLimited.at).toISOString()}, ` +
+            `hourly probe in ${formatDuration(candidate.usageLimited.nextProbeAt - now)})`,
+        )
+        .join("; "),
+  )
 }
 
 // --- the router ---
@@ -267,13 +380,14 @@ export interface AutoRouter {
   /**
    * Select the account that serves `modelId`, per the sticky policy: the
    * ranking above runs only at evaluation points - the cold start, an idle
-   * gap over IDLE_REEVALUATE_MS, the FORCED_REEVALUATE_MS window, or a bound
-   * account whose budget hit 0 (a live 402 records exactly that). Every other
-   * request serves the binding untouched: a 429 never swaps (the real error
-   * surfaces with its retry-after and the caller retries the same account -
-   * cache and budget maximization over speed) and a mid-session budget flip
-   * never swaps either. A model the binding does not offer falls back to the
-   * ranking for that one request without rebinding.
+   * gap over IDLE_REEVALUATE_MS, the FORCED_REEVALUATE_MS window, a bound
+   * account whose budget hit a genuinely-zero payload figure, or a bound
+   * account that became usage-limited. Every other request serves the binding
+   * untouched: a 429 never swaps (the real error surfaces with its
+   * retry-after and the caller retries the same account - cache and budget
+   * maximization over speed) and a mid-session budget flip never swaps
+   * either. A model the binding does not offer falls back to the ranking for
+   * that one request without rebinding.
    */
   select(modelId: string): Promise<Account>
   /**
@@ -298,6 +412,7 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
         budgetRemaining: state.budget?.remaining,
         cooldownUntil: state.cooldownUntil,
         rateLimitCount: state.rateLimitCount,
+        usageLimited: state.usageLimited,
       }
     })
 
@@ -318,9 +433,32 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
     const registered: { promise?: Promise<void> } = {}
     const pending = (async () => {
       try {
-        recordBudget(account.id, await fetcher(account), now())
+        const fetch = await fetcher(account)
+        recordBudget(account.id, fetch, now())
+        // The hourly probe's outcome rule on fetch completion: a limited
+        // account's fresh figures either lift the state (every reported
+        // figure shows headroom) or keep it (probes += 1, nextProbeAt an
+        // hour out; the entry message kept).
+        if (autoState(account.id).usageLimited !== undefined) {
+          if (budgetShowsHeadroom(fetch)) clearUsageLimited(account.id)
+          else keepUsageLimited(account.id, now())
+        }
       } catch (error) {
         recordBudgetError(account.id, error, now())
+        if (statusOf(error) === 402) {
+          // A budget fetch refused with the usage-limit error class enters
+          // the state with the same real cause (a fresh entry keeps the
+          // newest message and restarts the probe schedule).
+          noteUsageLimited(
+            account.id,
+            { message: error instanceof Error ? error.message : String(error), status: 402 },
+            now(),
+          )
+        } else {
+          // PROBE FAILED for a limited account: the state stays, the probe
+          // count and schedule advance honestly, the entry message is kept.
+          keepUsageLimited(account.id, now())
+        }
       } finally {
         // Delete only this fetch's own registration: resetAutoState() may have
         // registered a newer fetch for the same account while this one ran.
@@ -335,8 +473,16 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
   const refreshBudgets = async (): Promise<void> => {
     const nowMs = now()
     const stale = accounts.filter((account) => {
-      const budget = autoState(account.id).budget
-      return budget === undefined || nowMs - budget.fetchedAt >= BUDGET_TTL_MS
+      const state = autoState(account.id)
+      const budget = state.budget
+      return (
+        budget === undefined ||
+        nowMs - budget.fetchedAt >= BUDGET_TTL_MS ||
+        // The lazy hourly probe: a limited account is refetched when its
+        // nextProbeAt is due (ORed into the staleness filter; the
+        // ensureBudgetFetch dedupe prevents probe stampedes for free).
+        (state.usageLimited !== undefined && state.usageLimited.nextProbeAt <= nowMs)
+      )
     })
     await Promise.allSettled(stale.map(ensureBudgetFetch))
   }
@@ -358,11 +504,12 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
   }
 
   // The sticky binding: EVALUATION (the ranking above) runs only at the cold
-  // start, after the idle window, after the forced window, or when the bound
-  // account's budget hit 0 (a live 402 records exactly that). Every other
-  // request serves the binding untouched, maximizing prompt-cache warmth and
-  // budget drain-order; the background refresh keeps the store fresh for the
-  // status surfaces without ever swapping anything on its own.
+  // start, after the idle window, after the forced window, when the bound
+  // account's budget hit a genuinely-zero payload figure, or when the bound
+  // account became usage-limited (a live 402 records exactly that). Every
+  // other request serves the binding untouched, maximizing prompt-cache
+  // warmth and budget drain-order; the background refresh keeps the store
+  // fresh for the status surfaces without ever swapping anything on its own.
   let bound: Account | undefined
   let lastEvaluateAt = 0
   let lastRequestAt = 0
@@ -375,7 +522,8 @@ export function createAutoRouter(deps: AutoRouterDeps): AutoRouter {
         sticky === undefined ||
         nowMs - lastRequestAt > IDLE_REEVALUATE_MS ||
         nowMs - lastEvaluateAt > FORCED_REEVALUATE_MS ||
-        autoState(sticky.id).budget?.remaining === 0
+        autoState(sticky.id).budget?.remaining === 0 ||
+        autoState(sticky.id).usageLimited !== undefined
       const refreshing = refreshBudgets()
       if (evaluate) {
         await refreshing

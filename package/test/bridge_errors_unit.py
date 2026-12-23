@@ -501,6 +501,162 @@ def main():
                 str(error),
             )
 
+    # 16b. The payload's windows array maps through STRICTLY: valid windows
+    #      pass through verbatim (string name, finite amount and
+    #      usage_percentage required; used/counts_for/included/resets_at
+    #      type-checked when present, matching the protocol's zod schema field
+    #      for field), and a malformed windows field fails the WHOLE event with
+    #      a ValueError naming the real cause - a dropped at-limit entry could
+    #      fake headroom and clear the usage-limited state wrongly, so no
+    #      window entry is ever silently dropped.
+    def _windows_payload(windows):
+        return {"vibe_budget": {"usage_percentage": 5, "initial_budget": 10, "windows": windows}}
+
+    payload = {
+        "vibe_budget": {
+            "usage_percentage": 14.6598457,
+            "initial_budget": 300.0,
+            "currency": "USD",
+            "reset_at": "2026-12-26T00:00:00Z",
+            "windows": [
+                {
+                    "name": "month",
+                    "counts_for": "customer",
+                    "amount": 300.0,
+                    "used": 43.9795371,
+                    "usage_percentage": 14.6598457,
+                    "included": True,
+                    "resets_at": "2026-12-26T00:00:00Z",
+                }
+            ],
+        }
+    }
+    event = bridge.budget_event(payload)
+    check(
+        "valid windows pass through verbatim",
+        event.get("windows")
+        == [
+            {
+                "name": "month",
+                "counts_for": "customer",
+                "amount": 300.0,
+                "used": 43.9795371,
+                "usage_percentage": 14.6598457,
+                "included": True,
+                "resets_at": "2026-12-26T00:00:00Z",
+            }
+        ],
+        event,
+    )
+    check(
+        "legacy fields unchanged beside windows",
+        event["type"] == "budget"
+        and event["usage_percentage"] == 14.6598457
+        and event["initial_budget"] == 300.0
+        and event["currency"] == "USD"
+        and event["reset_at"] == "2026-12-26T00:00:00Z",
+        event,
+    )
+    minimal = bridge.budget_event(_windows_payload([{"name": "week", "amount": 50, "usage_percentage": 5}]))
+    check(
+        "window optionals stay absent when the payload omits them",
+        minimal.get("windows") == [{"name": "week", "amount": 50, "usage_percentage": 5}],
+        minimal,
+    )
+    numeric_resets = bridge.budget_event(
+        _windows_payload([{"name": "week", "amount": 50, "usage_percentage": 5, "resets_at": 1798761599}])
+    )
+    check(
+        "numeric resets_at passes through verbatim",
+        numeric_resets.get("windows")
+        == [{"name": "week", "amount": 50, "usage_percentage": 5, "resets_at": 1798761599}],
+        numeric_resets,
+    )
+    check(
+        "absent windows stay absent",
+        "windows" not in bridge.budget_event({"vibe_budget": {"usage_percentage": 5, "initial_budget": 10}}),
+        "the windows key must not appear when the payload carries no windows array",
+    )
+
+    def malformed_windows_case(name, windows, expected):
+        try:
+            bridge.budget_event(_windows_payload(windows))
+            check(f"malformed windows raise the real ValueError: {name}", False, "no ValueError raised")
+        except ValueError as error:
+            check(
+                f"malformed windows raise the real ValueError: {name}",
+                expected in str(error),
+                str(error),
+            )
+
+    malformed_windows_case("windows not an array", {"name": "month"}, "windows must be an array")
+    malformed_windows_case("entry not an object", ["month"], "windows[0] must be an object")
+    malformed_windows_case(
+        "missing name", [{"amount": 300, "usage_percentage": 5}], "windows[0] must have a string name"
+    )
+    malformed_windows_case(
+        "non-string name", [{"name": 7, "amount": 300, "usage_percentage": 5}], "windows[0] must have a string name"
+    )
+    malformed_windows_case(
+        "missing amount", [{"name": "month", "usage_percentage": 5}], "windows[0] must have a finite amount"
+    )
+    malformed_windows_case(
+        "string amount",
+        [{"name": "month", "amount": "300", "usage_percentage": 5}],
+        "windows[0] must have a finite amount",
+    )
+    malformed_windows_case(
+        "boolean amount",
+        [{"name": "month", "amount": True, "usage_percentage": 5}],
+        "windows[0] must have a finite amount",
+    )
+    malformed_windows_case(
+        "missing usage_percentage", [{"name": "month", "amount": 300}], "windows[0] must have a finite usage_percentage"
+    )
+    malformed_windows_case(
+        "nan usage_percentage",
+        [{"name": "month", "amount": 300, "usage_percentage": float("nan")}],
+        "windows[0] must have a finite usage_percentage",
+    )
+    malformed_windows_case(
+        "string used",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "used": "44"}],
+        "windows[0] used must be a finite number",
+    )
+    malformed_windows_case(
+        "boolean used",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "used": False}],
+        "windows[0] used must be a finite number",
+    )
+    malformed_windows_case(
+        "non-string counts_for",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "counts_for": 1}],
+        "windows[0] counts_for must be a string",
+    )
+    malformed_windows_case(
+        "non-boolean included",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "included": "yes"}],
+        "windows[0] included must be a boolean",
+    )
+    malformed_windows_case(
+        "object resets_at",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "resets_at": {"at": "now"}}],
+        "windows[0] resets_at must be a string or number",
+    )
+    malformed_windows_case(
+        "boolean resets_at",
+        [{"name": "month", "amount": 300, "usage_percentage": 5, "resets_at": True}],
+        "windows[0] resets_at must be a string or number",
+    )
+    malformed_windows_case(
+        "second entry malformed",
+        [
+            {"name": "month", "amount": 300, "usage_percentage": 5},
+            {"name": "week", "amount": 50, "usage_percentage": "5"},
+        ],
+        "windows[1] must have a finite usage_percentage",
+    )
+
     # 21. The 3.2.2 platform-header resolution: the orchestration is pure over
     # injected deps, so the contract runs offline. platform_headers(mistral_credentials_fn,
     # resolve_snapshot_fn, config, api_base) returns None without a credential,
