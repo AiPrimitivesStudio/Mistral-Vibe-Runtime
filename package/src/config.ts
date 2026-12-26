@@ -84,6 +84,19 @@ const accountId = (slug: string) => (slug.startsWith("mistral-vibe") ? slug : `m
 
 const credentialFile = (slug: string) => join(homedir(), ".vibe", `file_keyring.${slug}.json`)
 
+/**
+ * The account's own Vibe home (`~/.vibe/accounts/<slug>`, the same slug
+ * derivation the credential store uses): injected as VIBE_HOME into every
+ * bridge and login child so the account's OIDC SESSION slot
+ * (`oidc_tokens.sealed.json` under the home) is isolated per account -
+ * the per-account session isolation the store-level design intended. The
+ * credential STORE stays under VIBE_FILE_KEYRING_PATH (an absolute path
+ * FileKeyring never resolves through VIBE_HOME) and the crash dump stays at
+ * the vibe CLI's hardcoded `~/.vibe` root (unaffected by VIBE_HOME), so this
+ * home isolates exactly the session slot and nothing else.
+ */
+export const accountHome = (slug: string) => join(homedir(), ".vibe", "accounts", slug)
+
 // The all-named migration errors, verbatim from the design: they name the
 // removal AND the migration, never a generic mask.
 const REJECT_MAIN_ERROR = `The "main" flag is removed: every account is a named account with its own credential store (~/.vibe/file_keyring.<slug>.json) and its own model namespace (<slug>/<model>). Remove "main": true from the entry and keep its name. The plugin never writes the original ~/.vibe/file_keyring.json - it reads it only to copy the sealing key into an account store that lacks it (the split-store repair), and otherwise that file stays the vibe CLI's own store.`

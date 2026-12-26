@@ -190,7 +190,9 @@ test("onboardLogin heals a split store the moment the sign-in completes", async 
     },
   })
   try {
-    const result = await onboardLogin({ credentials: store })
+    // A whole account fixture (the all-named shape): onboardLogin derives the
+    // per-account VIBE_HOME from the namespace, so the fixture must carry it.
+    const result = await onboardLogin({ name: "T", id: "mistral-vibe-t", namespace: "t", credentials: store })
     assert.equal(result.status, "completed")
     const saved = JSON.parse(readFileSync(store, "utf8"))
     assert.equal(saved[SERVICE][TOKENS_ENTRY], "NEW", "the signed-in tokens stay")

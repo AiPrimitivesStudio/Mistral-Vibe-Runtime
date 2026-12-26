@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { realpath } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { resolveConfig } from "../src/config.ts"
@@ -270,6 +270,46 @@ test("environment(account) always sets the account's own credential store (every
     "C:/x/file_keyring.beta.json",
     "EVERY account gets its own store override - there is no no-override branch",
   )
+})
+
+// --- route D: the per-account Vibe home (per-account session isolation) ---
+
+test("environment(account) pins the account's own VIBE_HOME (route D: per-account session isolation)", () => {
+  const savedHome = process.env.VIBE_HOME
+  const savedTokenStore = process.env.VIBE_TOKEN_STORE
+  delete process.env.VIBE_HOME
+  delete process.env.VIBE_TOKEN_STORE
+  try {
+    const alpha = JSON.parse(environment(envAccount))
+    assert.equal(
+      alpha.VIBE_HOME,
+      join(homedir(), ".vibe", "accounts", "alpha"),
+      "the OIDC session slot (oidc_tokens.sealed.json) follows the account's own VIBE_HOME",
+    )
+    assert.equal(alpha.VIBE_TOKEN_STORE, undefined, "the rejected VIBE_TOKEN_STORE direction never ships")
+    // The per-account home is FORCED, not inherited: an ambient VIBE_HOME (a
+    // user shell export, a foreign wrapper) must never leak sessions across
+    // accounts - isolation is decided by the account alone.
+    process.env.VIBE_HOME = "C:/ambient/home"
+    const beta = JSON.parse(
+      environment({
+        name: "Beta",
+        id: "mistral-vibe-beta",
+        namespace: "beta",
+        credentials: "C:/x/file_keyring.beta.json",
+      }),
+    )
+    assert.equal(
+      beta.VIBE_HOME,
+      join(homedir(), ".vibe", "accounts", "beta"),
+      "the per-account home overrides any inherited VIBE_HOME - isolation is never ambient",
+    )
+  } finally {
+    if (savedHome === undefined) delete process.env.VIBE_HOME
+    else process.env.VIBE_HOME = savedHome
+    if (savedTokenStore === undefined) delete process.env.VIBE_TOKEN_STORE
+    else process.env.VIBE_TOKEN_STORE = savedTokenStore
+  }
 })
 
 test("process.ts keys every pool and observation site by a real account id (source guard: no default)", () => {

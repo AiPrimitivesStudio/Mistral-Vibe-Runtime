@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { resolveConfig } from "../src/config.ts"
 import { _setLoginDeps, _setSpawn, onboardLogin, oidcLoginDriver } from "../src/accounts.ts"
 
@@ -135,6 +135,32 @@ test("onboardLogin targets ONLY the account's own store: the env override and th
   )
   for (const path of readPaths)
     assert.equal(path, namedAccount.credentials, "every store poll reads the account's own store - never the original")
+})
+
+// --- route D: the login env carries the account's own Vibe home -------------
+
+test("onboardLogin's login env carries the account's own VIBE_HOME (new logins land per-account)", async () => {
+  const child = fakeChild()
+  const spawns = []
+  let reads = 0
+  _setSpawn((command, args, options) => {
+    spawns.push(options)
+    setImmediate(() => child.exit(0, "STATUS: completed\n"))
+    return child
+  })
+  const result = await onboardLogin(namedAccount, {
+    pollMs: 1,
+    timeoutMs: 60,
+    loginArgv: () => [INTERPRETER, DRIVER],
+    read: async () => (reads++ === 0 ? "EXISTING" : "NEW-LOGIN"),
+  })
+  assert.equal(result.status, "completed")
+  assert.equal(
+    spawns[0].env.VIBE_HOME,
+    join(homedir(), ".vibe", "accounts", "alpha"),
+    "the login's OIDC session slot lands in the account's own home (~/.vibe/accounts/<slug>)",
+  )
+  assert.equal(spawns[0].env.VIBE_TOKEN_STORE, undefined, "the rejected VIBE_TOKEN_STORE direction never ships")
 })
 
 test("onboardLogin requires the account: no undefined call, no original-store fallback", async () => {
