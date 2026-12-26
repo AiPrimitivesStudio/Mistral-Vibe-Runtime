@@ -7,7 +7,7 @@ import type { Readable } from "node:stream"
 import { basename, dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
-import type { Account } from "./config.js"
+import { accountHome, type Account } from "./config.js"
 
 // The guided login: the PLUGIN launches the SHIPPED headless OIDC driver
 // (src/oidc_login.py) instead of the `vibe --setup` Rust TUI, which cannot run
@@ -17,7 +17,10 @@ import type { Account } from "./config.js"
 // file-keyring environment (the JSON-file backend stores the OIDC session and
 // is selected through PYTHON_KEYRING_BACKEND/PYTHONPATH), and
 // VIBE_FILE_KEYRING_PATH points the login DIRECTLY at the account's own
-// store. The tokens land in the account's own file; the original store is
+// store, and VIBE_HOME (route D) lands the fresh OIDC session slot under
+// the account's own home ~/.vibe/accounts/<slug>, so each account's
+// session, store and seal key are isolated together. The tokens land in
+// the account's own file; the original store is
 // never in the flow - no backup, no restore, never destructive by
 // construction. All launch/time/filesystem operations are injectable, so
 // the flow is testable offline and deterministically.
@@ -183,7 +186,12 @@ const loginArgvDefault = async (): Promise<readonly string[]> => {
  * Run the guided login for the REQUIRED account: launch the shipped headless
  * OIDC driver with the file-keyring environment (the JSON-file backend)
  * and VIBE_FILE_KEYRING_PATH at the account's OWN store - the login writes
- * DIRECTLY into it, the original store is never in the flow - and wait for
+ * DIRECTLY into it, the original store is never in the flow - and VIBE_HOME
+ * at the account's own home, so the fresh session slot
+ * (oidc_tokens.sealed.json) lands under ~/.vibe/accounts/<slug> and the
+ * login is self-contained per account (the store carries the seal key, the
+ * home carries the session; the crash dump stays at the CLI's hardcoded
+ * ~/.vibe root, unaffected). Wait for
  * the store to receive the new credential. The driver's exit is the sign-in's
  * verdict: a failure REJECTS immediately with the real captured output; a
  * clean exit resolves and the store poll confirms the credential landed.
@@ -223,6 +231,14 @@ export async function onboardLogin(account: Account, deps: LoginDeps = {}): Prom
   // The account's own store is ALWAYS the target: there is no default
   // account, so the VIBE_FILE_KEYRING_PATH override is unconditional.
   env.VIBE_FILE_KEYRING_PATH = account.credentials
+  // Route D - the per-account Vibe home: the login's OIDC SESSION slot
+  // (~/.vibe/accounts/<slug>/oidc_tokens.sealed.json) follows VIBE_HOME, so
+  // a fresh login lands its session inside the account's own home - together
+  // with the store's seal key (the split-store repair) the login is
+  // self-contained per account. The store stays under the absolute
+  // VIBE_FILE_KEYRING_PATH (FileKeyring never reads VIBE_HOME). Forced over
+  // any inherited VIBE_HOME - isolation is never ambient.
+  env.VIBE_HOME = accountHome(account.namespace)
 
   const argv = await resolveArgv()
   let reportedUrl: string | undefined

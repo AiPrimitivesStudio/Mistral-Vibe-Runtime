@@ -9,7 +9,7 @@ import { StringDecoder } from "node:string_decoder"
 import { APICallError } from "@ai-sdk/provider"
 import { observeCacheHit } from "./cache.js"
 import { clearUsageLimited, noteRateLimit, noteUsageLimited } from "./auto.js"
-import { resolveConfig, type Account, type ResolvedConfig } from "./config.js"
+import { resolveConfig, accountHome, type Account, type ResolvedConfig } from "./config.js"
 import { Event } from "./protocol.js"
 import {
   installRuntime,
@@ -173,6 +173,14 @@ export const environment = (account: Account) => {
   // credential store (VIBE_FILE_KEYRING_PATH - the FileKeyring backend's
   // switch); there is no default account, so the override is unconditional.
   env.VIBE_FILE_KEYRING_PATH = account.credentials
+  // Route D - the per-account Vibe home: the account's OIDC SESSION slot
+  // (~/.vibe/accounts/<slug>/oidc_tokens.sealed.json) follows VIBE_HOME, so
+  // every bridge child resolves its session inside the account's own home.
+  // The store stays under the absolute VIBE_FILE_KEYRING_PATH (FileKeyring
+  // never reads VIBE_HOME) and the crash dump stays at the CLI's hardcoded
+  // ~/.vibe root, so the home isolates exactly the session slot. Forced over
+  // any inherited VIBE_HOME - isolation is never ambient.
+  env.VIBE_HOME = accountHome(account.namespace)
   return JSON.stringify(env)
 }
 
