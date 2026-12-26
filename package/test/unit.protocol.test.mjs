@@ -171,6 +171,49 @@ test("budget event carries the optional windows array; malformed window entries 
   )
 })
 
+test("budget event carries the optional display identity; a malformed identity fails the parse", () => {
+  const identity = { email: "anchor@example.invalid", name: "Anchor Green" }
+  // With the identity the event parses and carries it verbatim.
+  const withIdentity = Event.parse({ type: "budget", usage_percentage: 42.5, initial_budget: 10, identity })
+  assert.equal(withIdentity.type, "budget")
+  assert.deepEqual(withIdentity.identity, identity, "the identity parses through verbatim")
+  assert.equal(withIdentity.identity?.email, "anchor@example.invalid")
+  // Both fields are optional: an email-only identity, a name-only identity, and
+  // an empty identity object all parse (the honest shapes an ID token can yield).
+  assert.deepEqual(
+    Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: { email: "a@b.c" } }).identity,
+    {
+      email: "a@b.c",
+    },
+  )
+  assert.deepEqual(
+    Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: { name: "A B" } }).identity,
+    { name: "A B" },
+  )
+  assert.deepEqual(Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: {} }).identity, {})
+  // Without identity the event still parses: pre-identity bridges and API-key
+  // accounts (which have no ID token).
+  assert.equal(Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2 }).identity, undefined)
+  // Malformed variants fail the parse (strict, never a silent drop).
+  assert.equal(
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: "anchor@example.invalid" })
+      .success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: { email: 42 } }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: { name: 42 } }).success,
+    false,
+  )
+  assert.equal(
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: { email: null } }).success,
+    false,
+  )
+})
+
 test("Event parses the terminal budget event with optional fields", () => {
   const budget = Event.parse({ type: "budget", usage_percentage: 42.5, initial_budget: 10 })
   assert.equal(budget.type, "budget")

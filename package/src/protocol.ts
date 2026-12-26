@@ -57,13 +57,25 @@ export const Event = z.discriminatedUnion("type", [
   // optional windows array carries the per-window figures (name, amount,
   // usage_percentage required; used/counts_for/included/resets_at optional):
   // absent in events from pre-windows bridges and stored events, so it stays
-  // optional; window names are carried verbatim, never interpreted.
+  // optional; window names are carried verbatim, never interpreted. The
+  // optional identity carries the signed-in session's DISPLAY identity
+  // (email/name, decoded by the bridge from the ID token's claims through the
+  // CLI's own credential machinery): display data only, never an
+  // authorization decision; absent for API-key credentials (no ID token) and
+  // pre-identity bridges, and malformed values fail the parse instead of
+  // being silently dropped.
   z.object({
     type: z.literal("budget"),
     usage_percentage: z.number(),
     initial_budget: z.number(),
     currency: z.string().optional(),
     reset_at: z.union([z.string(), z.number()]).optional(),
+    identity: z
+      .object({
+        email: z.string().optional(),
+        name: z.string().optional(),
+      })
+      .optional(),
     windows: z
       .array(
         z.object({
