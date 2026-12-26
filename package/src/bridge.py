@@ -161,6 +161,101 @@ def no_credential_message():
     )
 
 
+# The decoded display identities, keyed by the ID token's digest: a refresh
+# that keeps the previous id_token (the CLI's documented behavior) hits the
+# cache and never re-decodes. Identity values are display data only; the
+# tokens themselves never leave this process.
+_IDENTITY_CACHE: dict[str, dict] = {}
+
+
+def decode_identity(id_token):
+    """Decode the display identity (email, name) from an ID token's claims.
+
+    Pure, so the decode is testable in isolation. The claims are the ID
+    token's own payload - unverified display data, never an authorization
+    decision (the request's credential was resolved by Vibe itself). email
+    and name pass through verbatim when they are strings; a missing name
+    composes from given_name/family_name. A token without any identity claim
+    yields None (the honest absence); a malformed token raises ValueError
+    naming the real cause, and the message never contains the token.
+    """
+    if not isinstance(id_token, str):
+        raise ValueError("The OIDC ID token must be a string")
+    segments = id_token.split(".")
+    if len(segments) < 2 or not segments[0] or not segments[1]:
+        raise ValueError("The OIDC ID token is malformed (not a JWT: header.payload.signature)")
+    payload = segments[1]
+    payload += "=" * (-len(payload) % 4)
+    import base64
+    import binascii
+
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (binascii.Error, ValueError, UnicodeError) as error:
+        raise ValueError(f"The OIDC ID token payload does not decode ({type(error).__name__}: {error})")
+    if not isinstance(claims, dict):
+        raise ValueError("The OIDC ID token claims are not an object")
+    identity = {}
+    email = claims.get("email")
+    if email is not None:
+        if not isinstance(email, str):
+            raise ValueError("The OIDC ID token email claim is not a string")
+        identity["email"] = email
+    name = claims.get("name")
+    if name is None:
+        name_parts = []
+        for part_name in ("given_name", "family_name"):
+            part = claims.get(part_name)
+            if part is None:
+                continue
+            if not isinstance(part, str):
+                raise ValueError(f"The OIDC ID token {part_name} claim is not a string")
+            name_parts.append(part)
+        name = " ".join(name_parts) or None
+    if name is not None:
+        if not isinstance(name, str):
+            raise ValueError("The OIDC ID token name claim is not a string")
+        identity["name"] = name
+    if not identity:
+        return None
+    return identity
+
+
+def stored_identity(mistral):
+    """The signed-in session's display identity, or None when absent.
+
+    The session is read through the CLI's OWN credential machinery
+    (read_stored_oidc_tokens - the same read /status performs), never by
+    parsing the store file. An API-key credential has no ID token, so its
+    identity is honestly absent even when a session sits in the store. A
+    read or decode failure propagates with its real cause (the existing
+    never-mask discipline); the decode is cached per ID token, so a refresh
+    that keeps the previous id_token never re-decodes.
+    """
+    from hashlib import sha256
+
+    try:
+        from vibe.core.platform_auth._api_key import ApiKeyPlatformCredentialProvider
+    except ImportError:  # pragma: no cover - the pinned 3.2.x runtime ships this module
+        ApiKeyPlatformCredentialProvider = None
+    if ApiKeyPlatformCredentialProvider is not None and isinstance(
+        getattr(mistral, "credentials", None), ApiKeyPlatformCredentialProvider
+    ):
+        return None
+    from vibe.setup.auth._oidc_runtime import read_stored_oidc_tokens
+
+    tokens = read_stored_oidc_tokens()
+    if tokens is None:
+        return None
+    id_token = tokens.id_token.get_secret_value()
+    if not id_token:
+        return None
+    revision = sha256(id_token.encode()).hexdigest()
+    if revision not in _IDENTITY_CACHE:
+        _IDENTITY_CACHE[revision] = decode_identity(id_token)
+    return _IDENTITY_CACHE[revision]
+
+
 # OIDC token resolution/refresh performs network I/O; without a bound a hang
 # before the completion starts would bypass every other timeout in the bridge.
 CREDENTIAL_TIMEOUT_S = 30
@@ -611,7 +706,17 @@ async def main():
         ) as client:
             response = await oidc_with_diagnosis(bounded(client.get(BUDGET_PATH), BUDGET_TIMEOUT_S), api_base)
             response.raise_for_status()
-        emit(budget_event(response.json()))
+        event = budget_event(response.json())
+        # The signed-in session's display identity rides the same event, at
+        # the same cadence, for the same account: display data only, decoded
+        # through the CLI's own credential machinery and cached per token.
+        # Absent for API-key credentials and signed-out stores; a malformed
+        # token fails the event with its real cause (never masked, never a
+        # silently dropped field).
+        identity = stored_identity(mistral)
+        if identity is not None:
+            event["identity"] = identity
+        emit(event)
         return
     from vibe.core import model_catalog
     from vibe.core.config.layers.model_catalog import apply_model_catalog
