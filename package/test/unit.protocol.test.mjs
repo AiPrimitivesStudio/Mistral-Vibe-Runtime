@@ -172,12 +172,12 @@ test("budget event carries the optional windows array; malformed window entries 
 })
 
 test("budget event carries the optional display identity; a malformed identity fails the parse", () => {
-  const identity = { email: "anchor@example.invalid", name: "Anchor Green" }
+  const identity = { email: "fixture@example.invalid", name: "Fixture Name" }
   // With the identity the event parses and carries it verbatim.
   const withIdentity = Event.parse({ type: "budget", usage_percentage: 42.5, initial_budget: 10, identity })
   assert.equal(withIdentity.type, "budget")
   assert.deepEqual(withIdentity.identity, identity, "the identity parses through verbatim")
-  assert.equal(withIdentity.identity?.email, "anchor@example.invalid")
+  assert.equal(withIdentity.identity?.email, "fixture@example.invalid")
   // Both fields are optional: an email-only identity, a name-only identity, and
   // an empty identity object all parse (the honest shapes an ID token can yield).
   assert.deepEqual(
@@ -196,7 +196,7 @@ test("budget event carries the optional display identity; a malformed identity f
   assert.equal(Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2 }).identity, undefined)
   // Malformed variants fail the parse (strict, never a silent drop).
   assert.equal(
-    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: "anchor@example.invalid" })
+    Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, identity: "fixture@example.invalid" })
       .success,
     false,
   )
