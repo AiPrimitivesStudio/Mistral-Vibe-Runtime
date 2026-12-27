@@ -446,28 +446,27 @@ test("a cooling-and-limited mix serves the soonest-cooling non-limited one", () 
 })
 
 test("all candidates usage-limited throws the design's exact composed error", () => {
-  const atWork = Date.UTC(2026, 11, 23, 20, 31, 7)
-  const atGravity = Date.UTC(2026, 11, 23, 20, 15, 2)
-  const now = atWork + 1_127_000 // = atGravity + 2_092_000: both probe durations land exactly
-  const workMessage = "Vibe budget exhausted. Wait for your included usage to reset."
-  const gravityMessage =
-    "You've used your weekly included Vibe usage · resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to keep going."
+  const atAlpha = Date.UTC(2027, 4, 17, 6, 52, 10)
+  const atBeta = Date.UTC(2027, 4, 17, 6, 36, 5)
+  const now = atAlpha + 1_127_000 // = atBeta + 2_092_000: both probe durations land exactly
+  const alphaMessage = "Vibe budget exhausted. Wait for your included usage to reset."
+  const betaMessage = "You have used your included weekly usage. It resets Monday 09:00 UTC."
   assert.throws(
     () =>
       selectAccount(
         [
           input({
-            id: "work",
+            id: "alpha",
             index: 0,
-            usageLimited: limitedState({ at: atWork, nextProbeAt: atWork + USAGE_LIMIT_PROBE_MS }),
+            usageLimited: limitedState({ at: atAlpha, nextProbeAt: atAlpha + USAGE_LIMIT_PROBE_MS }),
           }),
           input({
-            id: "gravity",
+            id: "beta",
             index: 1,
             usageLimited: limitedState({
-              message: gravityMessage,
-              at: atGravity,
-              nextProbeAt: atGravity + USAGE_LIMIT_PROBE_MS,
+              message: betaMessage,
+              at: atBeta,
+              nextProbeAt: atBeta + USAGE_LIMIT_PROBE_MS,
             }),
           }),
         ],
@@ -477,8 +476,8 @@ test("all candidates usage-limited throws the design's exact composed error", ()
     (error) =>
       error.message ===
       `All Mistral Vibe accounts are usage-limited for model "mistral-large" (mistral-vibe/auto/mistral-large): ` +
-        `account "work": ${workMessage} (status 402, observed 2026-12-23T20:31:07.000Z, hourly probe in 41m 13s); ` +
-        `account "gravity": ${gravityMessage} (status 402, observed 2026-12-23T20:15:02.000Z, hourly probe in 25m 8s)`,
+        `account "alpha": ${alphaMessage} (status 402, observed 2027-05-17T06:52:10.000Z, hourly probe in 41m 13s); ` +
+        `account "beta": ${betaMessage} (status 402, observed 2027-05-17T06:36:05.000Z, hourly probe in 25m 8s)`,
     "the error carries each account's verbatim recorded API sentence, status, observation time and probe duration",
   )
 })

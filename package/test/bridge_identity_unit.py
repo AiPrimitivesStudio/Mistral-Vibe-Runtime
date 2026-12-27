@@ -240,22 +240,22 @@ def main():
     bridge = load_bridge()
 
     # 1. decode_identity: a fabricated JWT with known claims decodes verbatim.
-    token = fabricated_token({"email": "anchor@example.invalid", "name": "Anchor Green", "sub": "fixture-sub"})
+    token = fabricated_token({"email": "fixture@example.invalid", "name": "Fixture Name", "sub": "fixture-sub"})
     check(
         "identity decodes email and name verbatim",
-        bridge.decode_identity(token) == {"email": "anchor@example.invalid", "name": "Anchor Green"},
+        bridge.decode_identity(token) == {"email": "fixture@example.invalid", "name": "Fixture Name"},
         bridge.decode_identity(token),
     )
-    composed = fabricated_token({"email": "anchor@example.invalid", "given_name": "Anchor", "family_name": "Green"})
+    composed = fabricated_token({"email": "fixture@example.invalid", "given_name": "Fixture", "family_name": "Name"})
     check(
         "name composes from given_name and family_name when the name claim is absent",
-        bridge.decode_identity(composed) == {"email": "anchor@example.invalid", "name": "Anchor Green"},
+        bridge.decode_identity(composed) == {"email": "fixture@example.invalid", "name": "Fixture Name"},
         bridge.decode_identity(composed),
     )
-    email_only = fabricated_token({"email": "anchor@example.invalid"})
+    email_only = fabricated_token({"email": "fixture@example.invalid"})
     check(
         "an email-only token decodes to the email alone",
-        bridge.decode_identity(email_only) == {"email": "anchor@example.invalid"},
+        bridge.decode_identity(email_only) == {"email": "fixture@example.invalid"},
         bridge.decode_identity(email_only),
     )
     check(
@@ -296,7 +296,7 @@ def main():
         first = bridge.stored_identity(types.SimpleNamespace(credentials=object()))
         check(
             "stored_identity reads the session through the CLI's read_stored_oidc_tokens",
-            calls["reads"] == 1 and first == {"email": "anchor@example.invalid", "name": "Anchor Green"},
+            calls["reads"] == 1 and first == {"email": "fixture@example.invalid", "name": "Fixture Name"},
             first,
         )
         original_decode = bridge.decode_identity
@@ -356,7 +356,7 @@ def main():
     check("the budget event still answers the budget request", budget is not None and error is None, error)
     check(
         "the budget event carries the identity verbatim",
-        budget is not None and budget.get("identity") == {"email": "anchor@example.invalid", "name": "Anchor Green"},
+        budget is not None and budget.get("identity") == {"email": "fixture@example.invalid", "name": "Fixture Name"},
         budget,
     )
     check(
@@ -379,7 +379,7 @@ def main():
     events, error, _ = run_budget_request(
         {
             "credentials": FakeApiKeyPlatformCredentialProvider(),
-            "stored_token": fabricated_token({"email": "anchor@example.invalid"}),
+            "stored_token": fabricated_token({"email": "fixture@example.invalid"}),
         }
     )
     budget = next((event for event in events if event.get("type") == "budget"), None)
