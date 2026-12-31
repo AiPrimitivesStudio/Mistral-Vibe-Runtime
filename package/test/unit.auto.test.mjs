@@ -617,6 +617,37 @@ test("budgetShowsHeadroom: every reported figure below its limit lifts; anything
     budgetShowsHeadroom({ remaining: 5, windows: [{ name: "week", amount: 50, usage_percentage: 100 }] }),
     false,
   )
+  // a null-amount window (issue #47) is judged on usage_percentage alone: the
+  // used-vs-amount comparison applies only to a numeric amount (a null amount
+  // neither fakes headroom nor proves exhaustion), so < 100 shows headroom...
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 0,
+      windows: [
+        { name: "month", amount: 100, usage_percentage: 0, included: true },
+        { name: "week", amount: null, usage_percentage: 0, included: true },
+      ],
+    }),
+    true,
+  )
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 0,
+      windows: [{ name: "week", amount: null, usage_percentage: 61.2, used: 30.6 }],
+    }),
+    true,
+  )
+  // ...and >= 100 keeps it limited, even with used present.
+  assert.equal(
+    budgetShowsHeadroom({
+      remaining: 0,
+      windows: [
+        { name: "month", amount: 100, usage_percentage: 0 },
+        { name: "week", amount: null, usage_percentage: 100, used: 42 },
+      ],
+    }),
+    false,
+  )
   // no windows: the top-level figure decides (remaining > 0 means usage below 100).
   assert.equal(budgetShowsHeadroom({ remaining: 0.01 }), true)
   assert.equal(budgetShowsHeadroom({ remaining: 0 }), false)

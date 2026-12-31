@@ -110,6 +110,21 @@ test("budget event carries the optional windows array; malformed window entries 
   assert.deepEqual(minimal.windows, [{ name: "week", amount: 50, usage_percentage: 5 }])
   // Without windows the event still parses: pre-windows bridges and stored events.
   assert.equal(Event.parse({ type: "budget", usage_percentage: 1, initial_budget: 2 }).windows, undefined)
+  // A null amount is the API's unavailable-limit semantics, carried through verbatim
+  // (issue #47): the schema accepts it beside a numeric sibling, never inventing a limit.
+  const nullAmount = Event.parse({
+    type: "budget",
+    usage_percentage: 0,
+    initial_budget: 100,
+    windows: [
+      { name: "month", amount: 100, usage_percentage: 0, included: true },
+      { name: "week", amount: null, usage_percentage: 0, included: true },
+    ],
+  })
+  assert.deepEqual(nullAmount.windows, [
+    { name: "month", amount: 100, usage_percentage: 0, included: true },
+    { name: "week", amount: null, usage_percentage: 0, included: true },
+  ])
   // Malformed variants fail the parse (strict, never a silent drop).
   assert.equal(
     Event.safeParse({ type: "budget", usage_percentage: 1, initial_budget: 2, windows: "month" }).success,

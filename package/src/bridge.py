@@ -565,23 +565,30 @@ def _finite_number(value):
 def _validated_window(index, entry):
     """Validate one windows entry; raise ValueError naming the real cause.
 
-    Required: string name, finite amount, finite usage_percentage (the figures
-    the usage-limit outcome rule reads). Optional, type-checked when present
-    (matching the protocol's zod schema field for field): finite used, string
-    counts_for, boolean included, string-or-number resets_at. Anything else the
-    API might add stays out of the event. A malformed entry fails the WHOLE
-    event: a dropped at-limit window could fake headroom and clear the
-    usage-limited state wrongly, so no entry is ever silently dropped.
+    Required: string name, finite usage_percentage, and an amount that is
+    either a finite number or an explicit null - the API's unavailable-limit
+    semantics for that window (issue #47), carried through verbatim as None,
+    never omitted, never a sentinel, never invented as a numeric limit. A
+    MISSING amount stays malformed, as does any non-finite non-null amount.
+    Optional, type-checked when present (matching the protocol's zod schema
+    field for field): finite used, string counts_for, boolean included,
+    string-or-number resets_at. Anything else the API might add stays out of
+    the event. A malformed entry fails the WHOLE event: a dropped at-limit
+    window could fake headroom and clear the usage-limited state wrongly, so
+    no entry is ever silently dropped.
     """
     if not isinstance(entry, dict):
         raise ValueError(f"Budget response windows[{index}] must be an object")
     if not isinstance(entry.get("name"), str):
         raise ValueError(f"Budget response windows[{index}] must have a string name")
-    if not _finite_number(entry.get("amount")):
+    if "amount" not in entry:
+        raise ValueError(f"Budget response windows[{index}] must have a finite amount")
+    amount = entry["amount"]
+    if amount is not None and not _finite_number(amount):
         raise ValueError(f"Budget response windows[{index}] must have a finite amount")
     if not _finite_number(entry.get("usage_percentage")):
         raise ValueError(f"Budget response windows[{index}] must have a finite usage_percentage")
-    window = {"name": entry["name"], "amount": entry["amount"], "usage_percentage": entry["usage_percentage"]}
+    window = {"name": entry["name"], "amount": amount, "usage_percentage": entry["usage_percentage"]}
     if "used" in entry:
         if not _finite_number(entry["used"]):
             raise ValueError(f"Budget response windows[{index}] used must be a finite number")
