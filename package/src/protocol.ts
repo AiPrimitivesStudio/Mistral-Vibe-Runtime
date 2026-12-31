@@ -80,7 +80,10 @@ export const Event = z.discriminatedUnion("type", [
       .array(
         z.object({
           name: z.string(),
-          amount: z.number(),
+          // A null amount is the API's unavailable-limit semantics for that
+          // window (issue #47): accepted and carried through verbatim, never
+          // invented as a numeric limit. A missing amount still fails.
+          amount: z.number().nullable(),
           usage_percentage: z.number(),
           used: z.number().optional(),
           counts_for: z.string().optional(),

@@ -15,7 +15,8 @@ import type { Account } from "./config.js"
 /** One per-window budget figure from the payload's windows array (names verbatim, never interpreted). */
 export interface BudgetWindow {
   name: string
-  amount: number
+  /** The window's limit: null when the API reports no amount for it (carried verbatim, never invented). */
+  amount: number | null
   usage_percentage: number
   used?: number
   resets_at?: string | number
@@ -185,13 +186,19 @@ export function recordBudget(accountId: string, budget: BudgetFetch, now: number
  * is at or over its limit (STILL LIMITED). Windows are read when present;
  * the legacy single-figure shape reads the top-level remaining (> 0 means
  * usage below 100). No time is read, no period is inferred, no window name is
- * interpreted: usage lifted because the freshest data says so.
+ * interpreted: usage lifted because the freshest data says so. A null-amount
+ * window (the API's unavailable-limit semantics, issue #47) is judged on its
+ * usage_percentage alone: the used-vs-amount comparison applies only to a
+ * numeric amount, so a null amount neither fakes headroom nor proves
+ * exhaustion - >= 100 keeps it limited, < 100 shows headroom.
  */
 export function budgetShowsHeadroom(fetch: BudgetFetch): boolean {
   const windows = fetch.windows ?? []
   if (windows.length > 0) {
     return windows.every(
-      (window) => window.usage_percentage < 100 && !(window.used !== undefined && window.used >= window.amount),
+      (window) =>
+        window.usage_percentage < 100 &&
+        !(window.amount !== null && window.used !== undefined && window.used >= window.amount),
     )
   }
   return fetch.remaining > 0

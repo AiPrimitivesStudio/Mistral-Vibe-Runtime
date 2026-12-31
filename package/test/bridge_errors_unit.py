@@ -502,13 +502,15 @@ def main():
             )
 
     # 16b. The payload's windows array maps through STRICTLY: valid windows
-    #      pass through verbatim (string name, finite amount and
-    #      usage_percentage required; used/counts_for/included/resets_at
-    #      type-checked when present, matching the protocol's zod schema field
-    #      for field), and a malformed windows field fails the WHOLE event with
-    #      a ValueError naming the real cause - a dropped at-limit entry could
-    #      fake headroom and clear the usage-limited state wrongly, so no
-    #      window entry is ever silently dropped.
+    #      pass through verbatim (string name, finite usage_percentage and an
+    #      amount that is a finite number or an explicit null - the API's
+    #      unavailable-limit semantics carried as None, issue #47; required;
+    #      used/counts_for/included/resets_at type-checked when present,
+    #      matching the protocol's zod schema field for field), and a
+    #      malformed windows field fails the WHOLE event with a ValueError
+    #      naming the real cause - a dropped at-limit entry could fake
+    #      headroom and clear the usage-limited state wrongly, so no window
+    #      entry is ever silently dropped.
     def _windows_payload(windows):
         return {"vibe_budget": {"usage_percentage": 5, "initial_budget": 10, "windows": windows}}
 
@@ -576,6 +578,34 @@ def main():
         "absent windows stay absent",
         "windows" not in bridge.budget_event({"vibe_budget": {"usage_percentage": 5, "initial_budget": 10}}),
         "the windows key must not appear when the payload carries no windows array",
+    )
+
+    # 16c. A null amount is the API's unavailable-limit semantics, carried
+    #      through verbatim (issue #47): the reporter's synthetic payload (a
+    #      numeric month window beside a week window whose amount is None,
+    #      numeric usage_percentage, included True - placeholder figures, no
+    #      real account data) must parse, with the week window's amount
+    #      carried as None - never omitted, never a sentinel, never invented
+    #      as a numeric limit. Every other check on that window is unchanged.
+    issue_payload = {
+        "vibe_budget": {
+            "initial_budget": 100,
+            "usage_percentage": 0,
+            "windows": [
+                {"name": "month", "amount": 100, "usage_percentage": 0, "included": True},
+                {"name": "week", "amount": None, "usage_percentage": 0, "included": True},
+            ],
+        }
+    }
+    issue_event = bridge.budget_event(issue_payload)
+    check(
+        "null weekly amount parses and carries None verbatim (issue #47)",
+        issue_event.get("windows")
+        == [
+            {"name": "month", "amount": 100, "usage_percentage": 0, "included": True},
+            {"name": "week", "amount": None, "usage_percentage": 0, "included": True},
+        ],
+        issue_event,
     )
 
     def malformed_windows_case(name, windows, expected):
